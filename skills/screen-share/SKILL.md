@@ -9,7 +9,7 @@ description: >-
   screen, switch shared windows, or stop screen sharing.
 ---
 
-# AGY Screen Share v2.4.0 Workflow
+# AGY Screen Share v2.6.0 Workflow
 
 ## Recent demonstration, click, or brief popup
 
@@ -96,10 +96,15 @@ can miss short events. Defaults are 120 seconds, 300 frames and 128 MiB of JPEG 
   (radius 1–1280 pixels, default 400). Use the returned crop-relative cursor
   coordinates. The image has no cursor graphic. If outside the shared source,
   ask the user to move the pointer into it.
-- `get_demo_recap`: Reads stored frames for the last 1–30 seconds. Selects 2–9
+- `get_demo_recap`: Reads stored frames for the last 1–30 seconds (plus RAM audio activity summary). Selects 2–9
   panels when available (default 6). Set `include_image=false` for text only.
-- `search_screen_memory`: Offline Windows WinRT OCR event memory (RAM-only,
-  zero image tokens, respects all privacy masks, fuzzy-dedups static UI flicker).
+- `get_shared_audio`: Slices 2–60 seconds of recent computer/window audio from the RAM-only
+  WASAPI Loopback ring buffer (isolates the shared window's audio or excludes Antigravity's
+  own voice; never touches microphone; zero disk persistence). If audio is offloaded or needs
+  inspection, call `read_file` on the returned `saved_path`.
+- `search_screen_memory`: Offline dual-track text memory (Windows UI Automation exact text for
+  unmasked PDFs/Word/browsers/editors + ROI WinRT OCR fallback; RAM-only, zero image tokens,
+  respects all privacy masks, fuzzy-dedups static UI flicker).
   Supports single `query` (space=AND, `|`=OR) or batch `queries=[...]` (up to 12)
   across up to 10 minutes of buffered history—or omit `query` for a chronological
   digest—returning `matches_by_query`, exact `seq`, `box`, and pre-padded

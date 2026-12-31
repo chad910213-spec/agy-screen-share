@@ -21,6 +21,7 @@ from PIL import Image
 
 from frame_buffer import BufferedFrame
 from ocr_queue import IndexQueue
+from uia_reader import UIAReaderWorker
 
 _CJK = r"\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef"
 _CJK_GAP_RE = re.compile(rf"(?<=[{_CJK}])\s+(?=[{_CJK}])")
@@ -394,6 +395,7 @@ class EventMemory:
         self,
         *,
         recognizer: Callable[[bytes], dict[str, Any]] | None = None,
+        uia_reader: Callable[[int], dict[str, Any]] | None = None,
         max_events: int = 600,
         max_age_sec: float = 120.0,
     ) -> None:
@@ -401,7 +403,12 @@ class EventMemory:
         if recognizer is None:
             self._worker = WinRTOcrWorker()
             recognizer = self._worker.recognize
+        self._uia_worker: UIAReaderWorker | None = None
+        if uia_reader is None and self._worker is not None:
+            self._uia_worker = UIAReaderWorker()
+            uia_reader = self._uia_worker.read_window
         self._recognize = recognizer
+        self._uia_read = uia_reader
         self._lock = threading.Lock()
         self._max_events = max(50, int(max_events))
         self._max_age_sec = max(10.0, min(600.0, float(max_age_sec)))
@@ -420,6 +427,9 @@ class EventMemory:
         self._prev_lines: list[tuple[str, list[int], list[str]]] = []
         self._prev_all_lines: list[dict[str, Any]] = []
         self._roi_scans = 0
+        self._uia_scans = 0
+        self._uia_empty_streak = 0
+        self._uia_skip_until = 0.0
         self._consecutive_roi = 0
         self._last_ocr_mode = "full"
         self._ocr_lang: str = ""
@@ -430,6 +440,8 @@ class EventMemory:
         self.clear()
         if self._worker is not None:
             self._worker.close()
+        if self._uia_worker is not None:
+            self._uia_worker.close()
 
     def configure(self, *, max_age_sec: float | None = None, max_events: int | None = None) -> None:
         with self._lock:
@@ -460,6 +472,9 @@ class EventMemory:
         self._prev_lines.clear()
         self._prev_all_lines.clear()
         self._roi_scans = 0
+        self._uia_scans = 0
+        self._uia_empty_streak = 0
+        self._uia_skip_until = 0.0
         self._consecutive_roi = 0
         self._last_ocr_mode = "full"
         self._last_ocr_error = ""
@@ -529,6 +544,8 @@ class EventMemory:
 
         key = self._key_for(state)
         roi_box: list[int] | None = None
+        try_uia = False
+        uia_hwnd = 0
         with self._lock:
             if self._target_key != key:
                 self._reset_locked()
@@ -536,6 +553,18 @@ class EventMemory:
             generation = self._generation
             if not force and frame.seq <= self._last_indexed_seq:
                 return False
+            # Privacy fail-closed: ONLY use UI Automation on unmasked single windows.
+            has_masks = bool((state.get("redaction") or {}).get("boxes"))
+            if (
+                self._uia_read is not None
+                and bool(state.get("uia_text", True))
+                and not has_masks
+                and state.get("mode") == "window"
+                and int(state.get("hwnd") or 0) > 0
+                and time.monotonic() >= self._uia_skip_until
+            ):
+                try_uia = True
+                uia_hwnd = int(state["hwnd"])
             # Fast ROI OCR when only a localized region changed (refresh full frame every 6th scan).
             fb = frame.focus_box
             if (
@@ -551,14 +580,31 @@ class EventMemory:
                 roi_box = [int(v) for v in fb]
             base_lines = list(self._prev_all_lines)
 
-        payload_bytes = frame.jpeg_bytes
+        used_uia = False
         active_roi: list[int] | None = None
-        if roi_box is not None:
-            cropped = _crop_roi_jpeg(frame.jpeg_bytes, roi_box)
-            if cropped is not None:
-                payload_bytes, active_roi = cropped
+        res: dict[str, Any] = {"lines": [], "ms": 0, "error": ""}
 
-        res = self._recognize(payload_bytes)
+        if try_uia and self._uia_read is not None:
+            uia_res = self._uia_read(uia_hwnd)
+            uia_lines = uia_res.get("lines") if not uia_res.get("error") else []
+            if isinstance(uia_lines, list) and len(uia_lines) >= 2:
+                res = uia_res
+                used_uia = True
+            else:
+                with self._lock:
+                    if self._generation == generation:
+                        self._uia_empty_streak += 1
+                        if self._uia_empty_streak >= 2:
+                            self._uia_skip_until = time.monotonic() + 15.0
+                            self._uia_empty_streak = 0
+
+        if not used_uia:
+            payload_bytes = frame.jpeg_bytes
+            if roi_box is not None:
+                cropped = _crop_roi_jpeg(frame.jpeg_bytes, roi_box)
+                if cropped is not None:
+                    payload_bytes, active_roi = cropped
+            res = self._recognize(payload_bytes)
 
         # Normalize extracted lines outside the lock.
         cleaned: list[dict[str, Any]] = []
@@ -608,7 +654,12 @@ class EventMemory:
                 return False
             self._last_indexed_ts = max(self._last_indexed_ts, frame.timestamp)
             self._indexed_frames += 1
-            if active_roi is not None:
+            if used_uia:
+                self._uia_scans += 1
+                self._uia_empty_streak = 0
+                self._consecutive_roi = 0
+                self._last_ocr_mode = "uia"
+            elif active_roi is not None:
                 self._roi_scans += 1
                 self._consecutive_roi += 1
                 self._last_ocr_mode = "roi"
@@ -665,6 +716,7 @@ class EventMemory:
             return {
                 "event_count": count,
                 "indexed_frames": self._indexed_frames if matches else 0,
+                "uia_scans": self._uia_scans if matches else 0,
                 "roi_scans": self._roi_scans if matches else 0,
                 "last_ocr_mode": self._last_ocr_mode if matches else "full",
                 "ocr_failures": self._ocr_failures if matches else 0,

@@ -40,6 +40,7 @@ STATE_FILE = STATE_DIR / "share_state.json"
 UI_PID_FILE = STATE_DIR / "ui_pid.json"
 LATEST_IMAGE_FILE = STATE_DIR / "latest.jpg"
 LATEST_TIMELINE_FILE = STATE_DIR / "latest_timeline.jpg"
+LATEST_AUDIO_FILE = STATE_DIR / "latest_audio.wav"
 
 _THREAD_LOCK = threading.Lock()
 
@@ -71,6 +72,9 @@ DEFAULT_STATE: dict[str, Any] = {
     "interval_ms": 800,
     "adaptive_sampling": True,
     "event_memory": True,
+    "uia_text": True,
+    "audio_capture": True,
+    "audio_seconds": 60,
     "ocr_interval_ms": 2000,
     "buffer_seconds": 120,
     "buffer_max_frames": 300,
@@ -200,6 +204,9 @@ def clamp_settings(
     buffer_max_mb: int | float | None = None,
     adaptive_sampling: bool | None = None,
     event_memory: bool | None = None,
+    uia_text: bool | None = None,
+    audio_capture: bool | None = None,
+    audio_seconds: int | float | None = None,
     ocr_interval_ms: int | float | None = None,
     jpeg_quality: int | float | None = None,
     change_threshold: float | None = None,
@@ -217,6 +224,12 @@ def clamp_settings(
         out["adaptive_sampling"] = bool(adaptive_sampling)
     if event_memory is not None:
         out["event_memory"] = bool(event_memory)
+    if uia_text is not None:
+        out["uia_text"] = bool(uia_text)
+    if audio_capture is not None:
+        out["audio_capture"] = bool(audio_capture)
+    if audio_seconds is not None:
+        out["audio_seconds"] = max(10, min(120, int(round(float(audio_seconds)))))
     if ocr_interval_ms is not None:
         out["ocr_interval_ms"] = max(1000, min(15000, int(round(float(ocr_interval_ms)))))
     if jpeg_quality is not None:
@@ -234,6 +247,9 @@ def update_settings(
     buffer_max_mb: int | float | None = None,
     adaptive_sampling: bool | None = None,
     event_memory: bool | None = None,
+    uia_text: bool | None = None,
+    audio_capture: bool | None = None,
+    audio_seconds: int | float | None = None,
     ocr_interval_ms: int | float | None = None,
     jpeg_quality: int | float | None = None,
     change_threshold: float | None = None,
@@ -245,6 +261,9 @@ def update_settings(
         buffer_max_mb=buffer_max_mb,
         adaptive_sampling=adaptive_sampling,
         event_memory=event_memory,
+        uia_text=uia_text,
+        audio_capture=audio_capture,
+        audio_seconds=audio_seconds,
         ocr_interval_ms=ocr_interval_ms,
         jpeg_quality=jpeg_quality,
         change_threshold=change_threshold,
@@ -299,7 +318,7 @@ def set_sharing(
 def _clear_session_locked(state: dict[str, Any], last_error: str = "") -> None:
     state.update(_EMPTY_SESSION, identity={}, redaction={}, last_error=last_error)
     failed = []
-    for path in (LATEST_IMAGE_FILE, LATEST_TIMELINE_FILE):
+    for path in (LATEST_IMAGE_FILE, LATEST_TIMELINE_FILE, LATEST_AUDIO_FILE):
         # Windows may briefly hold the file open during viewer refresh.
         for attempt in range(5):
             try:
@@ -385,6 +404,16 @@ def record_timeline(image_bytes: bytes, summary: str = "", *, session_id: str) -
 
 def record_capture(image_bytes: bytes, summary: str = "", *, session_id: str) -> Path:
     return _record(image_bytes, summary or "單張即時畫面", session_id, "single", LATEST_IMAGE_FILE)
+
+
+def record_audio(wav_bytes: bytes, *, session_id: str) -> Path:
+    """Write ephemeral session-bound WAV snippet (wiped on stop/switch; never alters image mirror)."""
+    with _state_lock():
+        state = _read_locked()
+        if not state["active"] or state["session_id"] != session_id:
+            raise RuntimeError("分享已停止或已切換來源，已捨棄本次音訊。")
+        _atomic_write(LATEST_AUDIO_FILE, wav_bytes)
+    return LATEST_AUDIO_FILE
 
 
 def request_open_viewer() -> dict[str, Any]:

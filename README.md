@@ -1,4 +1,4 @@
-# AGY Screen Share 2.4.0
+# AGY Screen Share 2.6.0
 
 ## 示範 10–30 秒的操作給 AGY 看
 
@@ -118,9 +118,10 @@
 | `set_share_target` | 依使用者明確指令切換分享特定視窗、單一螢幕或整個桌面 |
 | `get_shared_screen` | 擷取目前畫面（含游標），支援 `region` 區域放大與 `include_timeline` |
 | `review_screen` | 定格、原尺寸裁切、指定秒數對照及逐頁查閱 |
-| `get_demo_recap` | 回顧最近 1–30 秒的操作、短暫提示、文字變化及局部放大圖 |
+| `get_demo_recap` | 回顧最近 1–30 秒的操作、短暫提示、文字變化、系統聲音狀態及局部放大圖 |
+| `get_shared_audio` | 聽取最近 2–60 秒的電腦／指定視窗系統聲音（純記憶體 WASAPI Loopback，不錄麥克風、自動排除 AGY 語音） |
 | `get_cursor_region` | 原始尺寸的游標局部圖，`radius` 為 1–1280 像素，游標隱藏或超出分享範圍時回報錯誤 |
-| `search_screen_memory` | 零圖片 Token 搜尋／批次多關鍵字查詢（`queries`／`|`）背景本機 OCR 事件記憶（最多 10 分鐘），回傳 `frame_seq`、`box` 與預先擴展的 `context_box` |
+| `search_screen_memory` | 零圖片 Token 搜尋／批次多關鍵字查詢（`queries`／`|`）背景雙軌文字記憶（無遮罩文件優先 UI Automation 精準讀字＋ROI WinRT OCR 備援） |
 | `get_screen_timeline` | 輸出最近 N 秒連環圖、用 `before_seq` 連續分頁、用 `frame_seq` 單張檢視，或用 `frames=[{seq, box?}, ...]` 一次批次檢視最多 6 個歷史畫面／裁切圖 |
 | `show_what_i_saw` | 在桌面彈出／聚焦「AGY 視角」同步視窗，直接確認 AGY 剛才實際看到的畫面 |
 | `stop_sharing` | 立即停止分享並清空記憶體中的暫存影格 |
@@ -144,7 +145,9 @@ agy-screen-share/
     ├── sampling.py            # 滑鼠點擊偵測與動態取樣
     ├── share_state.py         # 跨行程分享狀態管理
     ├── frame_buffer.py        # 背景環形影格緩衝、變化偵測與時間軸連環圖合成
-    ├── event_memory.py        # 本機離線 WinRT OCR 背景事件記憶、模糊去重與批次搜尋
+    ├── event_memory.py        # 雙軌背景文字記憶（UI Automation＋ROI WinRT OCR）、模糊去重與批次搜尋
+    ├── uia_reader.py          # Windows UI Automation 文件／網頁精準讀字（僅可見範圍、有黑框遮罩時停用）
+    ├── audio_buffer.py        # 純記憶體 Windows WASAPI Process Loopback 系統音訊環形緩衝
     ├── ocr_queue.py           # 點擊與短暫變化的 OCR 排程
     ├── demo_recap.py          # 操作摘要與重點區域裁切
     ├── review_screen.py       # 定格多時間點對照與高解析度區域裁切

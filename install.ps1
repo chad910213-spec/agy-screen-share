@@ -51,6 +51,7 @@ Copy-Item "$repoDir\README.md" "$targetDir\README.md" -Force
 Copy-Item "$repoDir\rules\AGENTS.md" "$targetDir\rules\AGENTS.md" -Force
 Copy-Item "$repoDir\skills\screen-share\SKILL.md" "$targetDir\skills\screen-share\SKILL.md" -Force
 Copy-Item "$repoDir\server\*.py" "$targetDir\server\" -Force
+Copy-Item "$repoDir\server\*.ps1" "$targetDir\server\" -Force
 
 # 5. Generate machine-specific mcp_config.json
 $mcpServerPy = Join-Path $targetDir "server\mcp_server.py"

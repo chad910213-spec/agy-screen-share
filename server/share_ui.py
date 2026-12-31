@@ -674,6 +674,8 @@ class ShareBarApp:
         interval_var = tk.StringVar(value=f"{st['interval_ms'] / 1000:g}")
         adaptive_var = tk.BooleanVar(value=st["adaptive_sampling"])
         event_mem_var = tk.BooleanVar(value=bool(st.get("event_memory", True)))
+        uia_text_var = tk.BooleanVar(value=bool(st.get("uia_text", True)))
+        audio_cap_var = tk.BooleanVar(value=bool(st.get("audio_capture", True)))
         auto_tune_var = tk.BooleanVar(value=True)
         ocr_iv_var = tk.StringVar(value=f"{int(st.get('ocr_interval_ms') or 2000) / 1000:g}")
         max_mb_var = tk.StringVar(value=str(st["buffer_max_mb"]))
@@ -830,18 +832,28 @@ class ShareBarApp:
             selectcolor=SURFACE, font=("Microsoft JhengHei UI", 9),
         ).grid(row=8, column=0, columnspan=3, sticky="w", pady=4)
         tk.Checkbutton(
+            body, text="文件／網頁精準讀字（Windows UI Automation，有隱私黑框時自動停用）",
+            variable=uia_text_var, bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT,
+            selectcolor=SURFACE, font=("Microsoft JhengHei UI", 9),
+        ).grid(row=9, column=0, columnspan=3, sticky="w", pady=4)
+        tk.Checkbutton(
+            body, text="系統聲音緩衝（WASAPI Loopback，純記憶體、排除 AGY 語音不干擾對話）",
+            variable=audio_cap_var, bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT,
+            selectcolor=SURFACE, font=("Microsoft JhengHei UI", 9),
+        ).grid(row=10, column=0, columnspan=3, sticky="w", pady=4)
+        tk.Checkbutton(
             body, text="修改緩衝時長時自動配平其他參數（配平後仍可隨時手動微調）",
             variable=auto_tune_var, bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT,
             selectcolor=SURFACE, font=("Microsoft JhengHei UI", 9),
-        ).grid(row=9, column=0, columnspan=3, sticky="w", pady=4)
+        ).grid(row=11, column=0, columnspan=3, sticky="w", pady=4)
         tk.Label(body, text="事件記憶間隔（秒）：", bg=BG, fg=TEXT, font=("Microsoft JhengHei UI", 9)).grid(
-            row=10, column=0, sticky="w", pady=4
+            row=12, column=0, sticky="w", pady=4
         )
-        _make_entry(body, ocr_iv_var).grid(row=10, column=1, sticky="w", padx=(6, 8), pady=4)
+        _make_entry(body, ocr_iv_var).grid(row=12, column=1, sticky="w", padx=(6, 8), pady=4)
         tk.Label(body, text="1–15 秒，點擊與短暫變化優先記錄", bg=BG, fg=MUTED, font=("Microsoft JhengHei UI", 8)).grid(
-            row=10, column=2, sticky="w", pady=4
+            row=12, column=2, sticky="w", pady=4
         )
-        est_label.grid(row=11, column=0, columnspan=3, sticky="w", pady=(8, 4))
+        est_label.grid(row=13, column=0, columnspan=3, sticky="w", pady=(8, 4))
 
         for var in (interval_var, buf_sec_var, max_frames_var, quality_var, max_mb_var):
             var.trace_add("write", _update_estimate)
@@ -849,7 +861,7 @@ class ShareBarApp:
 
         # Footer buttons
         foot = tk.Frame(body, bg=BG)
-        foot.grid(row=12, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        foot.grid(row=14, column=0, columnspan=3, sticky="ew", pady=(10, 0))
 
         def _load_preset(*, demo: bool = False) -> None:
             interval_var.set("0.2" if demo else "0.8")
@@ -860,6 +872,8 @@ class ShareBarApp:
             max_mb_var.set("256" if demo else "128")
             adaptive_var.set(True)
             event_mem_var.set(True)
+            uia_text_var.set(True)
+            audio_cap_var.set(True)
             ocr_iv_var.set("1" if demo else "2")
 
         def _save_and_apply() -> None:
@@ -885,6 +899,8 @@ class ShareBarApp:
                 change_threshold=thr,
                 adaptive_sampling=adaptive_var.get(),
                 event_memory=event_mem_var.get(),
+                uia_text=uia_text_var.get(),
+                audio_capture=audio_cap_var.get(),
                 ocr_interval_ms=ocr_ms,
                 buffer_max_mb=mb,
             )
