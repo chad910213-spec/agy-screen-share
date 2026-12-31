@@ -411,7 +411,7 @@ class EventMemory:
         self._uia_read = uia_reader
         self._lock = threading.Lock()
         self._max_events = max(50, int(max_events))
-        self._max_age_sec = max(10.0, min(600.0, float(max_age_sec)))
+        self._max_age_sec = max(10.0, min(900.0, float(max_age_sec)))
         self._events: deque[EventRecord] = deque()
         self.queue = IndexQueue()
         self._evidence: deque[BufferedFrame] = deque()
@@ -446,7 +446,7 @@ class EventMemory:
     def configure(self, *, max_age_sec: float | None = None, max_events: int | None = None) -> None:
         with self._lock:
             if max_age_sec is not None:
-                self._max_age_sec = max(10.0, min(600.0, float(max_age_sec)))
+                self._max_age_sec = max(10.0, min(900.0, float(max_age_sec)))
             if max_events is not None:
                 self._max_events = max(50, int(max_events))
             self._prune_locked(time.time())
@@ -801,7 +801,7 @@ class EventMemory:
                 lo, hi = hi, lo
             window = [ev for ev in snapshot if lo <= max(0.0, ref_now - ev.timestamp) <= hi]
         else:
-            cutoff = ref_now - max(1.0, min(600.0, float(seconds)))
+            cutoff = ref_now - max(1.0, min(900.0, float(seconds)))
             window = [ev for ev in snapshot if ev.timestamp >= cutoff]
 
         def _enrich_line(ln: dict[str, Any]) -> dict[str, Any]:

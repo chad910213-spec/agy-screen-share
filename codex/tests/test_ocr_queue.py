@@ -28,6 +28,18 @@ def sequences(queue):
 
 
 class QueueTests(unittest.TestCase):
+    def test_fast_ocr_checks_capacity_before_admitting_rapid_scene_changes(self):
+        q = IndexQueue()
+        state = dict(STATE, ocr_interval_ms=1000)
+        q.offer(state, frame(1, 0))
+        self.assertEqual(sequences(q), [1])
+        for i in range(2, 4):
+            f = frame(i, 0.3 * (i-1))
+            f.change_score = 12.0
+            q.offer(state, f)
+        self.assertEqual(sequences(q), [2])
+        self.assertEqual(q.stats("one")["dropped_jobs"], 0)
+
     def test_click_and_post_click_survive_overload_in_order(self):
         q = IndexQueue(capacity=3)
         for i in range(1, 5):

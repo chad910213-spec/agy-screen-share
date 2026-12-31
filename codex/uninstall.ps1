@@ -8,7 +8,7 @@ if ($registration) {
 }
 
 # Never delete an entire tree. Only the identified package's known files are removed.
-foreach ($file in 'audio_buffer','demo_recap','event_memory','ocr_queue','review_screen','uia_reader','frame_buffer','mcp_server','redaction','sampling','share_state','share_ui','win_capture') {
+foreach ($file in 'audio_buffer','demo_recap','event_memory','ocr_queue','review_screen','session_review','uia_reader','frame_buffer','mcp_server','redaction','sampling','share_state','share_ui','win_capture') {
     $path = Join-Path $target "server\$file.py"
     if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
 }

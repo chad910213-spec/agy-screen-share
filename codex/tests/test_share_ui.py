@@ -125,6 +125,20 @@ class ShareBarTests(unittest.TestCase):
         self.assertEqual(str(self.app.combo.cget("state")), "readonly")
         self.assertFalse(ss.read_state()["active"])
 
+    def test_fifteen_minute_preset_retains_default_privacy(self):
+        self.app._open_settings()
+        dialog = self.app.settings_win
+        button(dialog, "900s").invoke()
+        button(dialog, "套用並儲存").invoke()
+        stored = ss.read_state()
+        self.assertEqual(stored["buffer_seconds"],900)
+        self.assertEqual(stored["interval_ms"],300)
+        self.assertEqual(stored["buffer_max_frames"],3450)
+        self.assertEqual(stored["buffer_max_mb"],832)
+        self.assertEqual(stored["ocr_interval_ms"],1000)
+        self.assertFalse(stored["audio_capture"])
+        self.assertFalse(stored["active"])
+
     def test_duration_auto_tunes_other_settings_and_allows_manual_override(self):
         self.assertEqual(ss.recommended_event_limit(600), 2400)
         rec15 = ss.recommend_settings_for_duration(15)
