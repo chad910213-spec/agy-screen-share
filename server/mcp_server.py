@@ -33,7 +33,7 @@ from share_state import (  # noqa: E402
 
 SUPPORTED_PROTOCOL = "2025-03-26"
 _WIN_CAPTURE_MTIME = (SERVER_DIR / "win_capture.py").stat().st_mtime
-_BUFFER = frame_buffer.RollingFrameBuffer(max_frames=45, max_age_sec=40.0)
+_BUFFER = frame_buffer.RollingFrameBuffer(max_frames=300, max_age_sec=120.0)
 _STOP_EVENT = threading.Event()
 
 
@@ -66,7 +66,7 @@ def _background_capture_loop() -> None:
                 continue
 
             was_active = True
-            interval_ms = max(300, min(5000, int(st.get("interval_ms") or 800)))
+            interval_ms = max(200, min(5000, int(st.get("interval_ms") or 800)))
             t0 = time.monotonic()
             _BUFFER.sample_once(st, force=False)
 
@@ -170,9 +170,9 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "interval_ms": {
                     "type": "integer",
-                    "minimum": 300,
+                    "minimum": 200,
                     "maximum": 5000,
-                    "description": "Background rolling capture interval in ms (e.g., 500, 800, 1000).",
+                    "description": "Background rolling capture interval in ms (e.g., 200, 300, 500, 800, 1000).",
                 },
             },
             "required": ["mode"],
@@ -221,7 +221,7 @@ TOOLS: list[dict[str, Any]] = [
                 "seconds": {
                     "type": "number",
                     "minimum": 2,
-                    "maximum": 40,
+                    "maximum": 120,
                     "default": 12,
                     "description": "How many recent seconds to include when include_timeline=true.",
                 },
@@ -249,9 +249,9 @@ TOOLS: list[dict[str, Any]] = [
                 "seconds": {
                     "type": "number",
                     "minimum": 2,
-                    "maximum": 40,
+                    "maximum": 120,
                     "default": 15,
-                    "description": "Time window in seconds to look back (default 15s, max 40s).",
+                    "description": "Time window in seconds to look back (default 15s, max 120s).",
                 },
                 "max_frames": {
                     "type": "integer",

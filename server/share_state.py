@@ -109,7 +109,7 @@ def set_sharing(
     if label is not None:
         updates["label"] = str(label)
     if interval_ms is not None:
-        updates["interval_ms"] = max(300, min(5000, int(interval_ms)))
+        updates["interval_ms"] = max(200, min(5000, int(interval_ms)))
     return write_state(updates)
 
 

@@ -61,7 +61,7 @@ def _load_badge_font(size: int = 16) -> ImageFont.ImageFont | ImageFont.FreeType
 class RollingFrameBuffer:
     """Continuously samples the shared target in a background daemon thread."""
 
-    def __init__(self, max_frames: int = 45, max_age_sec: float = 40.0) -> None:
+    def __init__(self, max_frames: int = 300, max_age_sec: float = 120.0) -> None:
         self._lock = threading.Lock()
         self._frames: deque[BufferedFrame] = deque(maxlen=max_frames)
         self._max_age_sec = max_age_sec
@@ -175,7 +175,7 @@ class RollingFrameBuffer:
 
     def get_recent(self, seconds: float = 15.0, max_frames: int = 6) -> list[BufferedFrame]:
         now = time.time()
-        seconds = max(1.0, min(40.0, float(seconds)))
+        seconds = max(1.0, min(120.0, float(seconds)))
         max_frames = max(1, min(9, int(max_frames)))
         cutoff = now - seconds
         with self._lock:

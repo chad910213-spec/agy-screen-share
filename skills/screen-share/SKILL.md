@@ -13,10 +13,10 @@ description: >-
 
 This plugin pairs a floating Windows Teams-style control bar (`AGY 螢幕分享`)
 with the `screen-share-mcp` MCP server. Once the user starts sharing, the MCP
-server runs a lightweight background rolling capture loop (every `0.5s`–`2.0s`,
+server runs a lightweight background rolling capture loop (every `0.2s`–`2.0s`,
 default `0.8s`) that stores recent screen changes + mouse cursor positions in
-RAM (up to 40 seconds) so you can see both the exact current view and the
-continuous sequence of recent actions.
+RAM (up to 120 seconds / 300 frames) so you can see both the exact current view
+and the continuous sequence of recent actions.
 
 ## Available MCP Tools (`screen-share-mcp`)
 
