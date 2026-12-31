@@ -9,7 +9,7 @@ description: >-
   screen, switch shared windows, or stop screen sharing.
 ---
 
-# AGY Screen Share v2.6.0 Workflow
+# AGY Screen Share v2.6.1 Workflow
 
 ## Recent demonstration, click, or brief popup
 
@@ -69,9 +69,10 @@ the pin, not player timestamps. Report missing offsets and actual time differenc
 
 This plugin pairs a floating Windows Teams-style control bar (`AGY 螢幕分享`)
 with the `screen-share-mcp` MCP server. Once the user starts sharing, the MCP
-server samples the selected source (base interval `0.2s`–`5.0s`, default `0.8s`).
+server samples the selected source (base interval `0.05s`–`5.0s`, default `0.8s`).
 Adaptive mode slows down on still scenes and reacts to observed clicks. Sampling
-can miss short events. Defaults are 120 seconds, 300 frames and 128 MiB of JPEG data.
+can miss short events. Defaults are 120 seconds, 300 frames and 128 MiB of JPEG data
+(configurable up to 600 seconds, 3,500 frames and 1,024 MiB with auto-tuning).
 
 ## Available MCP Tools (`screen-share-mcp`)
 
