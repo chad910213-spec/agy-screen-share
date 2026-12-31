@@ -171,13 +171,14 @@ class RollingFrameBuffer:
         self._review = None
         self._max_bytes = max(1, int(max_bytes))
         self._buffer_bytes = 0
-        self._max_age_sec = max(10.0, min(600.0, float(max_age_sec)))
+        self._max_age_sec = max(10.0, min(900.0, float(max_age_sec)))
         self._jpeg_quality = max(50, min(95, int(jpeg_quality)))
         self._change_threshold = max(0.2, min(15.0, float(change_threshold)))
         self._seq = 0
         self._last_fp: Image.Image | None = None
         self._flash_candidate: tuple[BufferedFrame, Image.Image, Image.Image, int] | None = None
         self._last_cursor: dict[str, Any] | None = None
+        self._origin = None
         self._last_stored_at: float = 0.0
         self._target_key: tuple[Any, ...] | None = None
         self._last_error: str = ""
@@ -199,7 +200,7 @@ class RollingFrameBuffer:
             if max_bytes is not None:
                 self._max_bytes = max(1, int(max_bytes))
             if max_age_sec is not None:
-                self._max_age_sec = max(10.0, min(600.0, float(max_age_sec)))
+                self._max_age_sec = max(10.0, min(900.0, float(max_age_sec)))
             if jpeg_quality is not None:
                 self._jpeg_quality = max(50, min(95, int(jpeg_quality)))
             if change_threshold is not None:
@@ -217,6 +218,7 @@ class RollingFrameBuffer:
         self._last_fp = None
         self._flash_candidate = None
         self._last_cursor = None
+        self._origin = None
         self._last_stored_at = 0.0
         self._target_key = None
         self._last_error = ""
@@ -346,6 +348,8 @@ class RollingFrameBuffer:
             if len(jpeg_bytes) > self._max_bytes:
                 self._last_error = "單張影格超出緩衝區容量。"
                 return False
+            if self._origin is None:
+                self._origin = now
             self._seq += 1
             self._frames.append(
                 BufferedFrame(
@@ -399,7 +403,7 @@ class RollingFrameBuffer:
         self, seconds: float = 15.0, max_frames: int = 6, *, state: dict[str, Any] | None = None
     ) -> list[BufferedFrame]:
         now = time.time()
-        seconds = max(1.0, min(600.0, float(seconds)))
+        seconds = max(1.0, min(900.0, float(seconds)))
         max_frames = max(1, min(9, int(max_frames)))
         cutoff = now - seconds
         with self._lock:
@@ -414,12 +418,20 @@ class RollingFrameBuffer:
     ) -> list[BufferedFrame]:
         """Return all retained frames from this session within [now - seconds, now]."""
         end = time.time() if now is None else now
-        start = end - max(0.0, min(600.0, float(seconds)))
+        start = end - max(0.0, min(900.0, float(seconds)))
         with self._lock:
             if not self._matches_locked(state):
                 return []
             self._prune_locked(time.time())
             return [f for f in self._frames if start <= f.timestamp <= end]
+
+    def session_snapshot(self, state, now):
+        """Keep the first sample as t=0 even after its JPEG has expired."""
+        with self._lock:
+            if not self._matches_locked(state):
+                return None, []
+            self._prune_locked(now)
+            return self._origin, [f for f in self._frames if f.timestamp <= now]
 
     def page(self, state, before):
         with self._lock:

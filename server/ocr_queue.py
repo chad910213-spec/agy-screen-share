@@ -65,6 +65,9 @@ class IndexQueue:
             if prev and (click or prev.transient):
                 self._admit(prev, 4 if prev.transient else 2)
             elapsed = frame.timestamp - self._last_offered_at
+            # Keep brief on-screen text in fast-changing demos when OCR is keeping up.
+            fast = (state.get("ocr_interval_ms", 2000) <= 1000
+                    and not self._jobs and self._claimed == self._done)
             if click:
                 self._admit(frame, 4)
             elif prev and (prev.trigger == "click" or prev.transient):
@@ -75,7 +78,7 @@ class IndexQueue:
                 self._admit(frame, 1)
             elif frame.focus_box and 0 < frame.changed_pct < 15 and elapsed >= 0.35:
                 self._admit(frame, 2)
-            elif frame.change_score >= 8 and elapsed >= 0.6:
+            elif frame.change_score >= 8 and elapsed >= (0.28 if fast else 0.6):
                 self._admit(frame, 1)
             elif elapsed >= state.get("ocr_interval_ms", 2000) / 1000:
                 self._admit(frame, 0)

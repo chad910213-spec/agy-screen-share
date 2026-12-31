@@ -161,7 +161,7 @@ def write_state(updates: dict[str, Any]) -> dict[str, Any]:
 
 def recommended_event_limit(buffer_seconds: int | float) -> int:
     """Scale OCR text event retention with target duration (text records are small in RAM)."""
-    sec = max(10, min(600, int(round(float(buffer_seconds)))))
+    sec = max(10, min(900, int(round(float(buffer_seconds)))))
     return max(600, min(5000, sec * 4))
 
 
@@ -172,7 +172,7 @@ def recommend_capacity_for(
     jpeg_quality: int | float = 78,
 ) -> dict[str, int]:
     """Compute matching max_frames and max_mb for a given (buffer_seconds, interval_ms) pair."""
-    sec = max(10, min(600, int(round(float(buffer_seconds)))))
+    sec = max(10, min(900, int(round(float(buffer_seconds)))))
     iv_ms = max(50, min(5000, int(round(float(interval_ms)))))
     q = max(50, min(95, int(round(float(jpeg_quality)))))
     raw_frames = int(math.ceil((sec / (iv_ms / 1000.0)) * 1.15))
@@ -188,7 +188,7 @@ def recommend_capacity_for(
 
 def recommend_settings_for_duration(buffer_seconds: int | float) -> dict[str, Any]:
     """Compute balanced capture/OCR settings using the full 50ms / 3500-frame / 1024-MiB range."""
-    sec = max(10, min(600, int(round(float(buffer_seconds)))))
+    sec = max(10, min(900, int(round(float(buffer_seconds)))))
     if sec <= 15:
         interval_ms = 50
     elif sec <= 30:
@@ -202,7 +202,7 @@ def recommend_settings_for_duration(buffer_seconds: int | float) -> dict[str, An
                 break
     quality = 82 if sec <= 60 else 78
     cap = recommend_capacity_for(sec, interval_ms, jpeg_quality=quality)
-    ocr_interval_ms = 1000 if sec <= 120 else 2000
+    ocr_interval_ms = 1000 if sec <= 120 or sec > 600 else 2000
     return {
         "buffer_seconds": sec,
         "interval_ms": interval_ms,
@@ -234,7 +234,7 @@ def clamp_settings(
     if interval_ms is not None:
         out["interval_ms"] = max(50, min(5000, int(round(float(interval_ms)))))
     if buffer_seconds is not None:
-        out["buffer_seconds"] = max(10, min(600, int(round(float(buffer_seconds)))))
+        out["buffer_seconds"] = max(10, min(900, int(round(float(buffer_seconds)))))
     if buffer_max_frames is not None:
         out["buffer_max_frames"] = max(20, min(3500, int(round(float(buffer_max_frames)))))
     if buffer_max_mb is not None:
