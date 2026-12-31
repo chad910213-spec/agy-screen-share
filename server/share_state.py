@@ -165,32 +165,51 @@ def recommended_event_limit(buffer_seconds: int | float) -> int:
     return max(600, min(5000, sec * 4))
 
 
-def recommend_settings_for_duration(buffer_seconds: int | float) -> dict[str, Any]:
-    """Compute balanced capture/OCR settings so the requested buffer_seconds is actually covered."""
+def recommend_capacity_for(
+    buffer_seconds: int | float,
+    interval_ms: int | float,
+    *,
+    jpeg_quality: int | float = 78,
+) -> dict[str, int]:
+    """Compute matching max_frames and max_mb for a given (buffer_seconds, interval_ms) pair."""
     sec = max(10, min(600, int(round(float(buffer_seconds)))))
-    # Reserve ~12% headroom under the 1000-frame cap for clicks/bursts.
-    candidates = (200, 300, 500, 800, 1000, 1500, 2000)
-    interval_ms = candidates[-1]
-    for iv_ms in candidates:
-        if (sec / (iv_ms / 1000.0)) <= 880:
-            interval_ms = iv_ms
-            break
-    frames = max(60, min(3500, int(math.ceil((sec / (interval_ms / 1000.0)) * 1.15))))
-    # Round frames nicely to multiples of 50 (clamped to 3500).
-    frames = min(3500, int(math.ceil(frames / 50.0) * 50))
-    ocr_interval_ms = 1000 if sec <= 120 else 2000
-    # Empirical 1080p q=78-82 average is ~0.24-0.26 MiB/frame; round up to 64 MiB steps.
-    est_mb = frames * (0.28 if interval_ms == 200 and sec <= 60 else 0.26)
+    iv_ms = max(50, min(5000, int(round(float(interval_ms)))))
+    q = max(50, min(95, int(round(float(jpeg_quality)))))
+    raw_frames = int(math.ceil((sec / (iv_ms / 1000.0)) * 1.15))
+    frames = max(60, min(3500, int(math.ceil(raw_frames / 50.0) * 50)))
+    # Calibrated to live 1080p frames (~0.24-0.26 MiB at q=78, scaling with quality)
+    per_frame_mb = (120.0 + (q - 50) * 3.8) / 1024.0
+    est_mb = frames * per_frame_mb * 1.08
     max_mb = max(128, min(1024, int(math.ceil(est_mb / 64.0) * 64)))
     if sec >= 120 and frames >= 300 and max_mb < 256:
         max_mb = 256
+    return {"buffer_max_frames": frames, "buffer_max_mb": max_mb}
+
+
+def recommend_settings_for_duration(buffer_seconds: int | float) -> dict[str, Any]:
+    """Compute balanced capture/OCR settings using the full 50ms / 3500-frame / 1024-MiB range."""
+    sec = max(10, min(600, int(round(float(buffer_seconds)))))
+    if sec <= 15:
+        interval_ms = 50
+    elif sec <= 30:
+        interval_ms = 100
+    else:
+        candidates = (200, 300, 500, 800, 1000, 1500, 2000)
+        interval_ms = candidates[-1]
+        for iv_ms in candidates:
+            if (sec / (iv_ms / 1000.0)) <= 3100:
+                interval_ms = iv_ms
+                break
+    quality = 82 if sec <= 60 else 78
+    cap = recommend_capacity_for(sec, interval_ms, jpeg_quality=quality)
+    ocr_interval_ms = 1000 if sec <= 120 else 2000
     return {
         "buffer_seconds": sec,
         "interval_ms": interval_ms,
-        "buffer_max_frames": frames,
-        "buffer_max_mb": max_mb,
+        "buffer_max_frames": cap["buffer_max_frames"],
+        "buffer_max_mb": cap["buffer_max_mb"],
         "ocr_interval_ms": ocr_interval_ms,
-        "jpeg_quality": 82 if sec <= 60 else 78,
+        "jpeg_quality": quality,
         "change_threshold": 1.6,
         "event_max_items": recommended_event_limit(sec),
     }

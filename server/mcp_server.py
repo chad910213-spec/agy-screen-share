@@ -1223,7 +1223,7 @@ def main() -> None:
                         {
                             "protocolVersion": client_ver,
                             "capabilities": {"tools": {}},
-                            "serverInfo": {"name": "screen-share", "version": "2.6.0"},
+                            "serverInfo": {"name": "screen-share", "version": "2.6.1"},
                         },
                     )
                 elif method == "ping":

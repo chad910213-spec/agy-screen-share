@@ -28,6 +28,7 @@ from share_state import (
     current_ui_hwnd,
     focus_existing_ui,
     read_state,
+    recommend_capacity_for,
     recommend_settings_for_duration,
     recommended_event_limit,
     set_sharing,
@@ -763,6 +764,30 @@ class ShareBarApp:
             if auto_tune_var.get():
                 _auto_tune_from_duration(force=True)
 
+        def _auto_tune_from_interval(*_args: Any) -> None:
+            if syncing_auto["active"] or not auto_tune_var.get():
+                return
+            try:
+                raw_sec = float(buf_sec_var.get())
+                raw_iv = float(interval_var.get())
+                raw_q = float(quality_var.get())
+                if not (math.isfinite(raw_sec) and math.isfinite(raw_iv) and raw_sec >= 10 and raw_iv >= 0.05):
+                    return
+            except Exception:
+                return
+            cap = recommend_capacity_for(raw_sec, raw_iv * 1000.0, jpeg_quality=raw_q)
+            syncing_auto["active"] = True
+            try:
+                max_frames_var.set(str(cap["buffer_max_frames"]))
+                max_mb_var.set(str(cap["buffer_max_mb"]))
+            finally:
+                syncing_auto["active"] = False
+            _update_estimate()
+
+        def _set_interval_preset(val: str) -> None:
+            interval_var.set(val)
+            _auto_tune_from_interval()
+
         # Row 1: Buffer retention seconds (Primary knob!)
         tk.Label(body, text="緩衝時長（秒）★：", bg=BG, fg=TEXT, font=("Microsoft JhengHei UI", 9, "bold")).grid(
             row=1, column=0, sticky="w", pady=6
@@ -780,11 +805,14 @@ class ShareBarApp:
         tk.Label(body, text="取樣間隔（秒）：", bg=BG, fg=TEXT, font=("Microsoft JhengHei UI", 9)).grid(
             row=2, column=0, sticky="w", pady=6
         )
-        _make_entry(body, interval_var).grid(row=2, column=1, sticky="w", padx=(6, 8), pady=6)
+        iv_entry = _make_entry(body, interval_var)
+        iv_entry.grid(row=2, column=1, sticky="w", padx=(6, 8), pady=6)
+        iv_entry.bind("<FocusOut>", lambda _e: _auto_tune_from_interval())
+        iv_entry.bind("<Return>", lambda _e: _auto_tune_from_interval())
         iv_btns = tk.Frame(body, bg=BG)
         iv_btns.grid(row=2, column=2, sticky="w", pady=6)
         for lbl, val in [("0.05s", "0.05"), ("0.1s", "0.1"), ("0.2s", "0.2"), ("0.5s", "0.5"), ("0.8s", "0.8"), ("1.0s", "1.0")]:
-            self._make_btn(iv_btns, lbl, lambda v=val: interval_var.set(v), padx=5, pady=2).pack(side="left", padx=2)
+            self._make_btn(iv_btns, lbl, lambda v=val: _set_interval_preset(v), padx=5, pady=2).pack(side="left", padx=2)
 
         # Row 3: Max frames
         tk.Label(body, text="最大影格數：", bg=BG, fg=TEXT, font=("Microsoft JhengHei UI", 9)).grid(
@@ -864,17 +892,22 @@ class ShareBarApp:
         foot.grid(row=14, column=0, columnspan=3, sticky="ew", pady=(10, 0))
 
         def _load_preset(*, demo: bool = False) -> None:
-            interval_var.set("0.2" if demo else "0.8")
-            buf_sec_var.set("60" if demo else "120")
-            max_frames_var.set("300")
-            quality_var.set("82" if demo else "78")
-            threshold_var.set("1.6")
-            max_mb_var.set("256" if demo else "128")
-            adaptive_var.set(True)
-            event_mem_var.set(True)
-            uia_text_var.set(True)
-            audio_cap_var.set(True)
-            ocr_iv_var.set("1" if demo else "2")
+            syncing_auto["active"] = True
+            try:
+                interval_var.set("0.2" if demo else "0.8")
+                buf_sec_var.set("60" if demo else "120")
+                max_frames_var.set("300")
+                quality_var.set("82" if demo else "78")
+                threshold_var.set("1.6")
+                max_mb_var.set("256" if demo else "128")
+                adaptive_var.set(True)
+                event_mem_var.set(True)
+                uia_text_var.set(True)
+                audio_cap_var.set(True)
+                ocr_iv_var.set("1" if demo else "2")
+            finally:
+                syncing_auto["active"] = False
+            _update_estimate()
 
         def _save_and_apply() -> None:
             try:
