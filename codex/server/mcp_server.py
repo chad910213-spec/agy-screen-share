@@ -28,6 +28,7 @@ if __name__ == "__main__":
 
 import audio_buffer  # noqa: E402
 import demo_recap
+import session_review
 import event_memory  # noqa: E402
 import frame_buffer  # noqa: E402
 import review_screen
@@ -237,6 +238,7 @@ def _launch_share_bar() -> str:
 
 TOOLS: list[dict[str, Any]] = [
     demo_recap.TOOL,
+    session_review.TOOL,
     review_screen.TOOL,
     {
         "name": "open_share_bar",
@@ -352,7 +354,7 @@ TOOLS: list[dict[str, Any]] = [
                 "seconds": {
                     "type": "number",
                     "minimum": 2,
-                    "maximum": 600,
+                    "maximum": 900,
                     "default": 12,
                     "description": "How many recent seconds to include when include_timeline=true.",
                 },
@@ -399,9 +401,9 @@ TOOLS: list[dict[str, Any]] = [
                 "seconds": {
                     "type": "number",
                     "minimum": 2,
-                    "maximum": 600,
+                    "maximum": 900,
                     "default": 15,
-                    "description": "Time window in seconds to look back (default 15s, max 600s).",
+                    "description": "Time window in seconds to look back (default 15s, max 900s).",
                 },
                 "max_frames": {
                     "type": "integer",
@@ -475,20 +477,20 @@ TOOLS: list[dict[str, Any]] = [
                 "seconds": {
                     "type": "number",
                     "minimum": 2,
-                    "maximum": 600,
+                    "maximum": 900,
                     "default": 120,
-                    "description": "How many recent seconds to search/summarize (default 120s, max 600s).",
+                    "description": "How many recent seconds to search/summarize (default 120s, max 900s).",
                 },
                 "start_ago_sec": {
                     "type": "number",
                     "minimum": 0,
-                    "maximum": 600,
+                    "maximum": 900,
                     "description": "Optional older bound in seconds ago (e.g., 300 for 5 minutes ago).",
                 },
                 "end_ago_sec": {
                     "type": "number",
                     "minimum": 0,
-                    "maximum": 600,
+                    "maximum": 900,
                     "description": "Optional newer bound in seconds ago (e.g., 240 for 4 minutes ago).",
                 },
                 "limit": {
@@ -729,7 +731,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             ]
         }
 
-    if name in {"get_shared_screen", "get_cursor_region", "get_screen_timeline", "review_screen", "get_demo_recap"}:
+    if name in {"get_shared_screen", "get_cursor_region", "get_screen_timeline", "review_screen", "get_demo_recap", "find_screen_evidence"}:
         st = read_state()
         if not st.get("active"):
             return {
@@ -749,7 +751,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             _check_session(st)
             result = _image_tool(name, args, st)
             _check_session(st)
-            if (name in {"get_demo_recap", "get_screen_timeline"} and st["event_memory"]
+            if (name in {"get_demo_recap", "get_screen_timeline", "find_screen_evidence"} and st["event_memory"]
                     and not _can_index(st["session_id"])):
                 raise RuntimeError("事件記憶設定或分享來源已變更，請重新查詢。")
             return result
@@ -875,6 +877,9 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _image_tool(name: str, args: dict[str, Any], st: dict[str, Any]) -> dict[str, Any]:
+    if name == "find_screen_evidence":
+        _apply_buffer_config(st)
+        return session_review.render(st, args, _BUFFER, _MEMORY)
     if name == "get_demo_recap":
         return demo_recap.render(st, args, _BUFFER, _MEMORY, audio=_AUDIO)
     if name == "review_screen":
@@ -1219,7 +1224,7 @@ def main() -> None:
                         {
                             "protocolVersion": client_ver,
                             "capabilities": {"tools": {}},
-                            "serverInfo": {"name": "screen_share", "version": "2.6.1"},
+                            "serverInfo": {"name": "screen_share", "version": "2.7.0"},
                         },
                     )
                 elif method == "ping":

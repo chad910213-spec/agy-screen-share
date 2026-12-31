@@ -709,7 +709,7 @@ class ShareBarApp:
 
         def _update_estimate(*_args: Any) -> None:
             try:
-                sec = max(10.0, min(600.0, float(buf_sec_var.get())))
+                sec = max(10.0, min(900.0, float(buf_sec_var.get())))
                 frames = max(20, min(3500, int(max_frames_var.get())))
                 q = max(50, min(95, int(quality_var.get())))
                 cap = max(16, min(1024, int(max_mb_var.get())))
@@ -799,7 +799,7 @@ class ShareBarApp:
         buf_entry.bind("<Return>", lambda _e: _auto_tune_from_duration())
         sec_btns = tk.Frame(body, bg=BG)
         sec_btns.grid(row=1, column=2, sticky="w", pady=6)
-        for lbl, val in [("15s", "15"), ("30s", "30"), ("60s", "60"), ("120s", "120"), ("300s", "300"), ("600s", "600")]:
+        for lbl, val in [("15s", "15"), ("30s", "30"), ("60s", "60"), ("120s", "120"), ("300s", "300"), ("600s", "600"), ("900s", "900")]:
             self._make_btn(sec_btns, lbl, lambda v=val: _set_duration_preset(v), padx=6, pady=2).pack(side="left", padx=2)
 
         # Row 2: Sampling interval (auto-tuned from duration, still manually editable)
