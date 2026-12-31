@@ -41,6 +41,10 @@ DEFAULT_STATE: dict[str, Any] = {
     "monitor_index": 1,
     "label": "尚未選擇",
     "interval_ms": 800,
+    "buffer_seconds": 120,
+    "buffer_max_frames": 300,
+    "jpeg_quality": 78,
+    "change_threshold": 1.6,
     "buffer_count": 0,
     "buffer_span_sec": 0.0,
     "updated_at": 0.0,
@@ -87,6 +91,46 @@ def write_state(updates: dict[str, Any]) -> dict[str, Any]:
     return state
 
 
+def clamp_settings(
+    *,
+    interval_ms: int | float | None = None,
+    buffer_seconds: int | float | None = None,
+    buffer_max_frames: int | float | None = None,
+    jpeg_quality: int | float | None = None,
+    change_threshold: float | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if interval_ms is not None:
+        out["interval_ms"] = max(200, min(5000, int(round(float(interval_ms)))))
+    if buffer_seconds is not None:
+        out["buffer_seconds"] = max(10, min(600, int(round(float(buffer_seconds)))))
+    if buffer_max_frames is not None:
+        out["buffer_max_frames"] = max(20, min(1000, int(round(float(buffer_max_frames)))))
+    if jpeg_quality is not None:
+        out["jpeg_quality"] = max(50, min(95, int(round(float(jpeg_quality)))))
+    if change_threshold is not None:
+        out["change_threshold"] = round(max(0.2, min(15.0, float(change_threshold))), 2)
+    return out
+
+
+def update_settings(
+    *,
+    interval_ms: int | float | None = None,
+    buffer_seconds: int | float | None = None,
+    buffer_max_frames: int | float | None = None,
+    jpeg_quality: int | float | None = None,
+    change_threshold: float | None = None,
+) -> dict[str, Any]:
+    updates = clamp_settings(
+        interval_ms=interval_ms,
+        buffer_seconds=buffer_seconds,
+        buffer_max_frames=buffer_max_frames,
+        jpeg_quality=jpeg_quality,
+        change_threshold=change_threshold,
+    )
+    return write_state(updates) if updates else read_state()
+
+
 def set_sharing(
     *,
     active: bool,
@@ -109,7 +153,7 @@ def set_sharing(
     if label is not None:
         updates["label"] = str(label)
     if interval_ms is not None:
-        updates["interval_ms"] = max(200, min(5000, int(interval_ms)))
+        updates.update(clamp_settings(interval_ms=interval_ms))
     return write_state(updates)
 
 

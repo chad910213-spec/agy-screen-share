@@ -61,16 +61,48 @@ def _load_badge_font(size: int = 16) -> ImageFont.ImageFont | ImageFont.FreeType
 class RollingFrameBuffer:
     """Continuously samples the shared target in a background daemon thread."""
 
-    def __init__(self, max_frames: int = 300, max_age_sec: float = 120.0) -> None:
+    def __init__(
+        self,
+        max_frames: int = 300,
+        max_age_sec: float = 120.0,
+        jpeg_quality: int = 78,
+        change_threshold: float = 1.6,
+    ) -> None:
         self._lock = threading.Lock()
-        self._frames: deque[BufferedFrame] = deque(maxlen=max_frames)
-        self._max_age_sec = max_age_sec
+        self._max_frames = max(20, min(1000, int(max_frames)))
+        self._frames: deque[BufferedFrame] = deque(maxlen=self._max_frames)
+        self._max_age_sec = max(10.0, min(600.0, float(max_age_sec)))
+        self._jpeg_quality = max(50, min(95, int(jpeg_quality)))
+        self._change_threshold = max(0.2, min(15.0, float(change_threshold)))
         self._seq = 0
         self._last_fp: bytes | None = None
         self._last_cursor: dict[str, Any] | None = None
         self._last_stored_at: float = 0.0
         self._target_key: tuple[Any, ...] | None = None
         self._last_error: str = ""
+
+    def configure(
+        self,
+        *,
+        max_frames: int | None = None,
+        max_age_sec: float | None = None,
+        jpeg_quality: int | None = None,
+        change_threshold: float | None = None,
+    ) -> None:
+        """Update buffer limits live without losing existing buffered frames."""
+        with self._lock:
+            if max_frames is not None:
+                new_max = max(20, min(1000, int(max_frames)))
+                if new_max != self._max_frames:
+                    self._max_frames = new_max
+                    self._frames = deque(self._frames, maxlen=new_max)
+            if max_age_sec is not None:
+                self._max_age_sec = max(10.0, min(600.0, float(max_age_sec)))
+            if jpeg_quality is not None:
+                self._jpeg_quality = max(50, min(95, int(jpeg_quality)))
+            if change_threshold is not None:
+                self._change_threshold = max(0.2, min(15.0, float(change_threshold)))
+            self._prune_locked(time.time())
 
     def clear(self) -> None:
         with self._lock:
@@ -128,16 +160,17 @@ class RollingFrameBuffer:
             should_store = (
                 force
                 or not self._frames
-                or diff >= 1.6
+                or diff >= self._change_threshold
                 or dist >= 22.0
                 or elapsed >= 3.0
             )
+            quality = self._jpeg_quality
             if not should_store:
                 self._prune_locked(now)
                 return False
 
         # Encode outside the lock so readers never block.
-        jpeg_bytes, out_w, out_h = encode_jpeg(img, max_edge=1280, quality=78)
+        jpeg_bytes, out_w, out_h = encode_jpeg(img, max_edge=1280, quality=quality)
         with self._lock:
             if self._target_key != key:
                 return False
@@ -169,13 +202,15 @@ class RollingFrameBuffer:
             return {
                 "buffer_count": count,
                 "buffer_span_sec": round(span, 1),
+                "buffer_max_frames": self._max_frames,
+                "buffer_max_sec": int(round(self._max_age_sec)),
                 "last_frame_age_sec": round(now - self._frames[-1].timestamp, 1) if count else None,
                 "last_error": self._last_error,
             }
 
     def get_recent(self, seconds: float = 15.0, max_frames: int = 6) -> list[BufferedFrame]:
         now = time.time()
-        seconds = max(1.0, min(120.0, float(seconds)))
+        seconds = max(1.0, min(600.0, float(seconds)))
         max_frames = max(1, min(9, int(max_frames)))
         cutoff = now - seconds
         with self._lock:

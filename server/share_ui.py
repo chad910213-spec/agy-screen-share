@@ -26,6 +26,7 @@ from share_state import (
     read_state,
     set_sharing,
     stop_sharing,
+    update_settings,
     write_state,
     write_ui_info,
 )
@@ -90,6 +91,7 @@ class ShareBarApp:
         self.agy_img_lbl: tk.Label | None = None
         self.agy_info_lbl: tk.Label | None = None
         self.agy_view_mode = "auto"  # "auto" | "single" | "timeline"
+        self.settings_win: tk.Toplevel | None = None
         self.last_sent_at = 0.0
         self.last_viewer_req = int(read_state().get("open_viewer_req") or 0)
         self._drag_x = 0
@@ -219,6 +221,9 @@ class ShareBarApp:
 
         self.agy_btn = self._make_btn(top_row, "AGY 視角", self._open_agy_viewer, padx=10)
         self.agy_btn.pack(side="left", padx=(0, 6))
+
+        self.settings_btn = self._make_btn(top_row, "設定", self._open_settings, padx=10)
+        self.settings_btn.pack(side="left", padx=(0, 6))
 
         self.collapse_btn = self._make_btn(top_row, "收合", self._toggle_compact, padx=8)
         self.collapse_btn.pack(side="left")
@@ -583,6 +588,178 @@ class ShareBarApp:
         except Exception as exc:
             self.agy_info_lbl.configure(text=f"讀取畫面失敗：{exc}")
 
+    def _open_settings(self) -> None:
+        if self.settings_win and self.settings_win.winfo_exists():
+            self.settings_win.deiconify()
+            self.settings_win.lift()
+            return
+
+        st = read_state()
+        win = tk.Toplevel(self.root)
+        self.settings_win = win
+        win.title("AGY 螢幕分享 — 設定")
+        win.configure(bg=BG)
+        win.attributes("-topmost", True)
+        win.resizable(False, False)
+
+        body = tk.Frame(win, bg=BG, padx=18, pady=14)
+        body.pack(fill="both", expand=True)
+
+        tk.Label(
+            body,
+            text="錄幀與緩衝設定（即時套用，免重開外掛）",
+            bg=BG,
+            fg=TEXT,
+            font=("Microsoft JhengHei UI", 10, "bold"),
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 12))
+
+        interval_var = tk.StringVar(value=f"{int(st.get('interval_ms') or 800) / 1000:.1f}")
+        buf_sec_var = tk.StringVar(value=str(int(st.get("buffer_seconds") or 120)))
+        max_frames_var = tk.StringVar(value=str(int(st.get("buffer_max_frames") or 300)))
+        quality_var = tk.StringVar(value=str(int(st.get("jpeg_quality") or 78)))
+        threshold_var = tk.StringVar(value=str(float(st.get("change_threshold") or 1.6)))
+        est_var = tk.StringVar(value="")
+
+        def _make_entry(parent: tk.Widget, var: tk.StringVar, width: int = 8) -> tk.Entry:
+            return tk.Entry(
+                parent,
+                textvariable=var,
+                width=width,
+                bg=SURFACE,
+                fg=TEXT,
+                insertbackground=TEXT,
+                relief="flat",
+                highlightbackground=BORDER,
+                highlightthickness=1,
+                font=("Microsoft JhengHei UI", 9),
+                justify="center",
+            )
+
+        def _update_estimate(*_args: Any) -> None:
+            try:
+                sec = max(10.0, min(600.0, float(buf_sec_var.get())))
+                frames = max(20, min(1000, int(max_frames_var.get())))
+                q = max(50, min(95, int(quality_var.get())))
+                est_kb = 65 + (q - 50) * 2.1  # rough 1280x720 JPEG size estimate
+                est_mb = (frames * est_kb) / 1024.0
+                iv = max(0.2, min(5.0, float(interval_var.get())))
+                needed = int(min(1000, round(sec / iv)))
+                warn = f"（建議至少 {needed} 幀以覆蓋 {int(sec)} 秒）" if frames < needed else ""
+                est_var.set(f"預估記憶體上限：約 {est_mb:.1f} MB RAM {warn}")
+            except Exception:
+                est_var.set("請輸入有效數字")
+
+        def _auto_calc_frames() -> None:
+            try:
+                iv = max(0.2, min(5.0, float(interval_var.get())))
+                sec = max(10.0, min(600.0, float(buf_sec_var.get())))
+                suggested = max(20, min(1000, int(round(sec / iv))))
+                max_frames_var.set(str(suggested))
+                _update_estimate()
+            except Exception:
+                pass
+
+        # Row 1: Sampling interval
+        tk.Label(body, text="取樣間隔（秒）：", bg=BG, fg=TEXT, font=("Microsoft JhengHei UI", 9)).grid(
+            row=1, column=0, sticky="w", pady=6
+        )
+        _make_entry(body, interval_var).grid(row=1, column=1, sticky="w", padx=(6, 8), pady=6)
+        iv_btns = tk.Frame(body, bg=BG)
+        iv_btns.grid(row=1, column=2, sticky="w", pady=6)
+        for lbl, val in [("0.2s", "0.2"), ("0.3s", "0.3"), ("0.5s", "0.5"), ("0.8s", "0.8"), ("1.0s", "1.0"), ("2.0s", "2.0")]:
+            self._make_btn(iv_btns, lbl, lambda v=val: interval_var.set(v), padx=6, pady=2).pack(side="left", padx=2)
+
+        # Row 2: Buffer retention seconds
+        tk.Label(body, text="緩衝時長（秒）：", bg=BG, fg=TEXT, font=("Microsoft JhengHei UI", 9)).grid(
+            row=2, column=0, sticky="w", pady=6
+        )
+        _make_entry(body, buf_sec_var).grid(row=2, column=1, sticky="w", padx=(6, 8), pady=6)
+        sec_btns = tk.Frame(body, bg=BG)
+        sec_btns.grid(row=2, column=2, sticky="w", pady=6)
+        for lbl, val in [("30s", "30"), ("60s", "60"), ("120s", "120"), ("300s", "300"), ("600s", "600")]:
+            self._make_btn(sec_btns, lbl, lambda v=val: buf_sec_var.set(v), padx=6, pady=2).pack(side="left", padx=2)
+
+        # Row 3: Max frames
+        tk.Label(body, text="最大影格數：", bg=BG, fg=TEXT, font=("Microsoft JhengHei UI", 9)).grid(
+            row=3, column=0, sticky="w", pady=6
+        )
+        _make_entry(body, max_frames_var).grid(row=3, column=1, sticky="w", padx=(6, 8), pady=6)
+        self._make_btn(body, "依時長與間隔自動計算", _auto_calc_frames, padx=8, pady=2).grid(
+            row=3, column=2, sticky="w", pady=6
+        )
+
+        # Row 4: JPEG quality
+        tk.Label(body, text="壓縮品質 (50–95)：", bg=BG, fg=TEXT, font=("Microsoft JhengHei UI", 9)).grid(
+            row=4, column=0, sticky="w", pady=6
+        )
+        _make_entry(body, quality_var).grid(row=4, column=1, sticky="w", padx=(6, 8), pady=6)
+        tk.Label(body, text="越高越清晰，記憶體略增（預設 78）", bg=BG, fg=MUTED, font=("Microsoft JhengHei UI", 8)).grid(
+            row=4, column=2, sticky="w", pady=6
+        )
+
+        # Row 5: Change sensitivity
+        tk.Label(body, text="變化靈敏度 (0.2–15)：", bg=BG, fg=TEXT, font=("Microsoft JhengHei UI", 9)).grid(
+            row=5, column=0, sticky="w", pady=6
+        )
+        _make_entry(body, threshold_var).grid(row=5, column=1, sticky="w", padx=(6, 8), pady=6)
+        tk.Label(body, text="越小越敏感，靜止時仍會每 3 秒保底一幀", bg=BG, fg=MUTED, font=("Microsoft JhengHei UI", 8)).grid(
+            row=5, column=2, sticky="w", pady=6
+        )
+
+        # Row 6: Live RAM estimate
+        tk.Label(
+            body, textvariable=est_var, bg=BG, fg="#60a5fa", font=("Microsoft JhengHei UI", 8), anchor="w"
+        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(8, 4))
+
+        for var in (interval_var, buf_sec_var, max_frames_var, quality_var):
+            var.trace_add("write", _update_estimate)
+        _update_estimate()
+
+        # Footer buttons
+        foot = tk.Frame(body, bg=BG)
+        foot.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+
+        def _restore_defaults() -> None:
+            interval_var.set("0.8")
+            buf_sec_var.set("120")
+            max_frames_var.set("300")
+            quality_var.set("78")
+            threshold_var.set("1.6")
+
+        def _save_and_apply() -> None:
+            try:
+                iv_ms = float(interval_var.get()) * 1000.0
+                sec = int(float(buf_sec_var.get()))
+                frames = int(float(max_frames_var.get()))
+                q = int(float(quality_var.get()))
+                thr = float(threshold_var.get())
+            except Exception:
+                messagebox.showwarning("設定格式錯誤", "請確認所有欄位都是有效的數字。", parent=win)
+                return
+
+            new_st = update_settings(
+                interval_ms=iv_ms,
+                buffer_seconds=sec,
+                buffer_max_frames=frames,
+                jpeg_quality=q,
+                change_threshold=thr,
+            )
+            self.last_state_ts = float(new_st.get("updated_at", 0.0))
+            self._apply_state_to_ui(new_st)
+            interval_var.set(f"{int(new_st.get('interval_ms') or 800) / 1000:.1f}")
+            buf_sec_var.set(str(int(new_st.get("buffer_seconds") or 120)))
+            max_frames_var.set(str(int(new_st.get("buffer_max_frames") or 300)))
+            quality_var.set(str(int(new_st.get("jpeg_quality") or 78)))
+            threshold_var.set(str(float(new_st.get("change_threshold") or 1.6)))
+            win.destroy()
+
+        self._make_btn(foot, "恢復預設", _restore_defaults, padx=10, pady=4).pack(side="left")
+        self._make_btn(foot, "取消", win.destroy, padx=10, pady=4).pack(side="right")
+        self._make_btn(foot, "套用並儲存", _save_and_apply, bg=BLUE, padx=14, pady=4).pack(side="right", padx=(0, 6))
+
+        win.update_idletasks()
+        exclude_window_from_capture(_top_hwnd(win))
+
     def _apply_state_to_ui(self, state: dict[str, Any]) -> None:
         active = bool(state.get("active"))
         label = str(state.get("label") or "尚未選擇")
@@ -592,6 +769,8 @@ class ShareBarApp:
         interval_ms = int(state.get("interval_ms") or 800)
         buf_count = int(state.get("buffer_count") or 0)
         buf_span = float(state.get("buffer_span_sec") or 0.0)
+        buf_sec_limit = int(state.get("buffer_seconds") or 120)
+        buf_max_frames = int(state.get("buffer_max_frames") or 300)
 
         # Sync interval dropdown display
         for idx, (_, ms) in enumerate(INTERVAL_OPTIONS):
@@ -609,7 +788,11 @@ class ShareBarApp:
             self.compact_dot.configure(fg=GREEN)
             self.compact_lbl.configure(text=f"錄幀中({sec_lbl})：{short_label}")
             self.compact_stop_btn.configure(text="停止分享", bg=RED, activebackground=RED_HOVER)
-            buf_text = f"緩衝 {buf_count} 幀（涵蓋 {buf_span:.1f} 秒）" if buf_count else "背景錄幀啟動中…"
+            buf_text = (
+                f"緩衝 {buf_count}/{buf_max_frames} 幀（涵蓋 {buf_span:.1f}s / 上限 {buf_sec_limit}s）"
+                if buf_count
+                else "背景錄幀啟動中…"
+            )
             if last_cap > 0:
                 ts = time.strftime("%H:%M:%S", time.localtime(last_cap))
                 self.info_lbl.configure(text=f"每 {sec_lbl} 採樣 ｜ {buf_text} ｜ AGY 上次查看：{ts}（累計 {count} 次）")
@@ -624,7 +807,7 @@ class ShareBarApp:
             self.compact_lbl.configure(text="AGY 未分享")
             self.compact_stop_btn.configure(text="開始分享", bg=BLUE, activebackground=BLUE_HOVER)
             self.info_lbl.configure(
-                text=f"目前間隔 {sec_lbl} ｜ 選視窗後按「開始分享」即背景持續錄幀（關閉視窗自動停止）"
+                text=f"目前間隔 {sec_lbl} ｜ 緩衝上限 {buf_sec_limit}s / {buf_max_frames} 幀 ｜ 點「設定」可自訂"
             )
 
     def _sync_from_state(self, force: bool = False) -> None:

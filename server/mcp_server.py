@@ -50,6 +50,16 @@ def _wc():
     return win_capture
 
 
+def _apply_buffer_config(st: dict[str, Any]) -> None:
+    """Sync live rolling buffer limits from persisted settings."""
+    _BUFFER.configure(
+        max_frames=int(st.get("buffer_max_frames") or 300),
+        max_age_sec=float(st.get("buffer_seconds") or 120),
+        jpeg_quality=int(st.get("jpeg_quality") or 78),
+        change_threshold=float(st.get("change_threshold") or 1.6),
+    )
+
+
 def _background_capture_loop() -> None:
     """Continuously sample the shared target while sharing is active."""
     last_stat_sync = 0.0
@@ -57,6 +67,7 @@ def _background_capture_loop() -> None:
     while not _STOP_EVENT.is_set():
         try:
             st = read_state()
+            _apply_buffer_config(st)
             active = bool(st.get("active"))
             if not active:
                 if was_active:
@@ -221,7 +232,7 @@ TOOLS: list[dict[str, Any]] = [
                 "seconds": {
                     "type": "number",
                     "minimum": 2,
-                    "maximum": 120,
+                    "maximum": 600,
                     "default": 12,
                     "description": "How many recent seconds to include when include_timeline=true.",
                 },
@@ -249,9 +260,9 @@ TOOLS: list[dict[str, Any]] = [
                 "seconds": {
                     "type": "number",
                     "minimum": 2,
-                    "maximum": 120,
+                    "maximum": 600,
                     "default": 15,
-                    "description": "Time window in seconds to look back (default 15s, max 120s).",
+                    "description": "Time window in seconds to look back (default 15s, max 600s).",
                 },
                 "max_frames": {
                     "type": "integer",
@@ -317,6 +328,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
     if name == "get_share_status":
         st = read_state()
+        _apply_buffer_config(st)
         bstats = _BUFFER.stats()
         return {
             "content": [
@@ -331,6 +343,10 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                             "title": st.get("title"),
                             "monitor_index": st.get("monitor_index"),
                             "interval_ms": st.get("interval_ms", 800),
+                            "buffer_seconds": st.get("buffer_seconds", 120),
+                            "buffer_max_frames": st.get("buffer_max_frames", 300),
+                            "jpeg_quality": st.get("jpeg_quality", 78),
+                            "change_threshold": st.get("change_threshold", 1.6),
                             "capture_count": st.get("capture_count", 0),
                             "last_capture_at": st.get("last_capture_at", 0.0),
                             **bstats,
