@@ -109,6 +109,20 @@ def _match(kind, text):
     return True
 
 
+def _code_bonus(raw):
+    # OCR often splits a model into individual letters. Preserve boundaries
+    # first so a username next to a score doesn't outrank a compact model ID.
+    raw = unicodedata.normalize("NFKC", raw).casefold()
+    def score(token):
+        if not 3 <= len(token) <= 14 or not _match("code", token):
+            return 0
+        digits = sum(c.isdigit() for c in token)
+        return 1 + 3 * (digits >= 2) + 2 * bool(re.fullmatch(r"[a-z]{1,4}-?[0-9]+[a-z0-9]*", token))
+    direct = max((score(t) for t in re.findall("[a-z0-9-]+", raw)), default=0)
+    joined = max((score(t) for t in re.findall("[a-z0-9-]+", _norm(raw))), default=0)
+    return max(direct, joined * 0.65)
+
+
 def _find(q, frames, origin, lines, counts):
     terms = [_norm(s) for s in q.get("terms", [])]
     kind = q.get("kind", "text" if terms else "frame")
@@ -135,6 +149,8 @@ def _find(q, frames, origin, lines, counts):
                     continue
                 # Prefer distinctive, legible lines over repeated HUD labels.
                 value = strength*10 + min(len(norm), 24)/24 + min(b-y, 60)/30 + 2/counts[norm]
+                if kind == "code":
+                    value += _code_bonus(line["text"])
                 if value > best:
                     best, hit = value, line
             if hit is None:

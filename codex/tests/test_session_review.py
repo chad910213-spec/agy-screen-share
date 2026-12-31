@@ -120,6 +120,16 @@ class SessionReviewTests(unittest.TestCase):
         self.assertFalse(ss.LATEST_IMAGE_FILE.exists())
         self.assertTrue(mcp._handle_tool_call(self.tool, {"queries":[{}]})["isError"])
 
+    def test_model_rank_above_names_adjacent_to_scores(self):
+        self.sample(-40, "ZX-88B")
+        self.sample(-30, "Q 7 3 A")
+        self.sample(-20, "BrightGhost 447")
+        self.sample(-10, "0 GhostRangst")
+        self.sample(-5, "Player1")
+        info, _ = self.query({"kind":"code", "limit":2})
+        self.assertEqual([h["text"] for h in info["groups"][0]["hits"]],
+                         ["ZX-88B", "Q 7 3 A"])
+
     def test_invalid_limits_and_types_fail_before_capture(self):
         for queries in [[],[{}]*13,[{"limit":5}]*3,[{"start_sec":4,"end_sec":2}],
                         [{"at_sec":float("nan")}],[{"at_sec":True}],[{"kind":"missing"}],
