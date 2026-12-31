@@ -1,30 +1,66 @@
 ---
 name: screen-share
 description: >-
-  Teams-style Windows screen and window sharing with background 0.5-1s rolling
-  frame buffer, mouse cursor pointer overlay, and timeline storyboard replay
+  Teams-style Windows screen and window sharing with adaptive sampling,
+  privacy masks, native cursor detail, and timeline storyboard replay
   for Antigravity Voice mode and chat collaboration. Use whenever the user asks
   to share their screen/window, refers to what is on screen right now or what
   they just did over the last few seconds, wants to zoom into part of the
   screen, switch shared windows, or stop screen sharing.
 ---
 
-# AGY Screen Share v2.0 Workflow
+# AGY Screen Share v2.3.1 Workflow
+
+## Fast 2-turn recall across 1–10 minutes (Zero-image-token batch search first!)
+
+When the user asks one or more questions about earlier moments in the session (e.g., "5 分 51 秒的畫面是什麼？",
+"剛才幾分鐘前那個報錯寫什麼？", or a multi-question quiz over a long video):
+1. **Turn 1 (0 image tokens)**: Call `search_screen_memory` ONCE—use `queries=[...]` (up to 12 independent OR queries)
+   or `|`-separated `query` (or omit `query` with `seconds=120` / `start_ago_sec` / `end_ago_sec` for a chronological digest).
+   The tool returns `matches_by_query` and `events`, with exact `seq`, `box`, and pre-padded `context_box`.
+2. **Turn 2 (batch visual verification)**: Call `get_screen_timeline(frames=[{"seq": <seq1>, "box": <context_box1>}, ...])`
+   to fetch up to 6 historical frames or crops in ONE single tool call (omit `box` when you need full-frame context like vehicle details or wing fire).
+   Never guess visual counts or unindexed details from OCR text alone—always inspect the image!
+
+## Video, game HUD, or several questions about the same moment
+
+Confirm sharing is active. Pin immediately with `review_screen(seconds_ago=[30,15,0])`.
+The last image is the reference. Reuse the returned `review_id` for the entire
+question set. Omitting it creates a NEW pin. Times are wall-clock seconds before
+the pin, not player timestamps. Report missing offsets and actual time differences.
+
+1. Inspect the overview for the layout. With that same ID, separately call
+   `review_screen(review_id=...,box=[0,0,1000,200])` for the upper HUD and
+   `box=[0,750,1000,1000]` for the lower HUD. Locate the actual minimap,
+   selected unit panel, resources, countdown, score and labels. Refine each
+   crop using thousandths of the full frame [left,top,right,bottom]. Read
+   team colors from the UI. Distinguish unavailable details from zero.
+2. For movement and attacks compare the same area at [30,15,10,5,2,0].
+   Check for camera movement, zoom, obscured units, and paused playback.
+3. For destruction or brief notifications, locate the event feed and use
+   `review_screen(review_id=...,box=...,page_start=0)`. Follow next_start
+   through the entire requested interval. Pages run newest to oldest.
+   Verify with explicit event text or visual evidence. Disappearance alone
+   is insufficient. Cite actual offsets and mark unexamined intervals.
+4. For earlier history outside the pin use `get_screen_timeline(before_seq=0)`
+   then next_before_seq until null or the requested time. Inspect details via
+   frame_seq. The rolling buffer can expire. A normal 6-panel summary cannot
+   establish full coverage. Answer each question separately, isolating visible
+   facts from hypotheses. Never imply audio is available.
 
 This plugin pairs a floating Windows Teams-style control bar (`AGY 螢幕分享`)
 with the `screen-share-mcp` MCP server. Once the user starts sharing, the MCP
-server runs a lightweight background rolling capture loop (every `0.2s`–`2.0s`,
-default `0.8s`) that stores recent screen changes + mouse cursor positions in
-RAM (up to 120 seconds / 300 frames) so you can see both the exact current view
-and the continuous sequence of recent actions.
+server samples the selected source (base interval `0.2s`–`5.0s`, default `0.8s`).
+Adaptive mode slows down on still scenes and reacts to observed clicks. Sampling
+can miss short events. Defaults are 120 seconds, 300 frames and 128 MiB of JPEG data.
 
 ## Available MCP Tools (`screen-share-mcp`)
 
 - `open_share_bar`: Opens (or focuses) the floating control bar on the user's
   desktop so they can select a window/monitor, choose capture interval
-  (`0.5s` / `0.8s` / `1.0s` / `2.0s`), preview a frame, and start/stop sharing.
+  and use **預覽與遮罩** to draw masks before starting a share.
 - `get_share_status`: Checks whether sharing is active, target label, sampling
-  interval, and rolling-buffer stats (`buffer_count`, `buffer_span_sec`).
+  interval, mask count, errors and rolling-buffer stats (`buffer_count`, `buffer_span_sec`, `buffer_bytes`).
 - `list_share_targets`: Lists monitors and visible windows (titles only, no
   screenshot).
 - `set_share_target`: Explicitly starts/switches sharing (`mode`: `"window"`,
@@ -37,11 +73,23 @@ and the continuous sequence of recent actions.
     `top_right`, `bottom_left`, `bottom_right`) for reading tiny text
   - `include_timeline: true` (`seconds`, `timeline_frames`) to return BOTH the
     crisp current frame AND a timestamped storyboard of recent changes.
+- `get_cursor_region`: Returns a native-size crop under the visible pointer
+  (radius 1–1280 pixels, default 400). Use the returned crop-relative cursor
+  coordinates. The image has no cursor graphic. If outside the shared source,
+  ask the user to move the pointer into it.
+- `search_screen_memory`: Offline Windows WinRT OCR event memory (RAM-only,
+  zero image tokens, respects all privacy masks, fuzzy-dedups static UI flicker).
+  Supports single `query` (space=AND, `|`=OR) or batch `queries=[...]` (up to 12)
+  across up to 10 minutes of buffered history—or omit `query` for a chronological
+  digest—returning `matches_by_query`, exact `seq`, `box`, and pre-padded
+  `context_box` ready for batch `get_screen_timeline(frames=[...])`.
 - `get_screen_timeline`: Returns a timestamped multi-frame storyboard grid
   (`seconds` default `15`, `max_frames` default `6`, max `9`) from the rolling
-  buffer so you can trace continuous mouse movement, clicks, transitions, or
-  flashing error messages. Pass `frame_seq` to inspect any specific historical
-  frame from the storyboard at full stored resolution.
+  buffer, pages all retained frames via `before_seq`, inspects a single frame
+  via `frame_seq` (+ optional `box`), OR batch-fetches 1–6 historical frames/crops
+  in ONE call via `frames=[{"seq": ..., "box": ...}, ...]` at stored resolution
+  (1280 px, or 1920 px with a JPEG budget of at least 256 MiB).
+  A click marker means a mouse press was observed, not that an action succeeded.
 - `show_what_i_saw`: Opens (or focuses) the live **AGY 視角** mirror window on
   the user's desktop showing the exact latest frame or storyboard that AGY just
   received, so the user can confirm AGY saw what they intended.
@@ -52,11 +100,12 @@ and the continuous sequence of recent actions.
 1. **Privacy first**: Never call `set_share_target` unless the user explicitly
    asks to start or switch sharing to a screen/window. If sharing is off and
    the user asks you to look at their screen, call `open_share_bar` and let
-   them pick the target and click **開始分享**.
+   them pick the target and click **開始分享**. When masks are needed, let
+   the user draw them via **預覽與遮罩** and choose **套用遮罩並分享**.
+   Never stop and restart sharing to bypass a mask or an unavailable target.
 2. **Proactive inspection while sharing is ON**: When sharing is active and the
-   user uses visual/deictic phrasing ("你看這個", "滑鼠指的這裡", "這個畫面",
-   "這個報錯"), immediately call `get_shared_screen` without waiting for them
-   to explicitly say "截圖".
+   user points at small text ("滑鼠指的這裡"), use `get_cursor_region`.
+   For the current view ("你看這個", "這個畫面", "這個報錯") call `get_shared_screen`.
 3. **Continuous actions & flashing errors**: When the user asks about something
    that just happened ("我剛剛點這裡怎麼沒反應", "剛才閃過去的視窗是什麼",
    "你看我這幾秒的操作過程"), call `get_screen_timeline(seconds=15, max_frames=6)`

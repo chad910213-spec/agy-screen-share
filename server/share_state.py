@@ -5,8 +5,13 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import json
+import msvcrt
 import os
+import threading
 import time
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +26,8 @@ _kernel32.CloseHandle.restype = wt.BOOL
 _user32 = ctypes.windll.user32
 _user32.IsWindow.argtypes = [wt.HWND]
 _user32.IsWindow.restype = wt.BOOL
+_user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+_user32.GetWindowThreadProcessId.restype = wt.DWORD
 _user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
 _user32.ShowWindow.restype = wt.BOOL
 _user32.SetForegroundWindow.argtypes = [wt.HWND]
@@ -33,27 +40,44 @@ UI_PID_FILE = STATE_DIR / "ui_pid.json"
 LATEST_IMAGE_FILE = STATE_DIR / "latest.jpg"
 LATEST_TIMELINE_FILE = STATE_DIR / "latest_timeline.jpg"
 
-DEFAULT_STATE: dict[str, Any] = {
+_THREAD_LOCK = threading.Lock()
+
+_EMPTY_SESSION: dict[str, Any] = {
     "active": False,
-    "mode": "monitor",  # "window" | "monitor" | "all"
-    "hwnd": 0,
-    "title": "",
-    "monitor_index": 1,
-    "label": "尚未選擇",
-    "interval_ms": 800,
-    "buffer_seconds": 120,
-    "buffer_max_frames": 300,
-    "jpeg_quality": 78,
-    "change_threshold": 1.6,
+    "session_id": "",
+    "identity": {},
+    "redaction": {},
     "buffer_count": 0,
     "buffer_span_sec": 0.0,
-    "updated_at": 0.0,
+    "buffer_bytes": 0,
+    "event_count": 0,
+    "ocr_lang": "",
     "last_capture_at": 0.0,
     "capture_count": 0,
     "last_sent_kind": "",
     "last_sent_path": "",
     "last_sent_summary": "",
     "last_sent_at": 0.0,
+}
+
+DEFAULT_STATE: dict[str, Any] = {
+    **_EMPTY_SESSION,
+    "mode": "monitor",  # "window" | "monitor" | "all"
+    "hwnd": 0,
+    "title": "",
+    "monitor_index": 1,
+    "label": "尚未選擇",
+    "interval_ms": 800,
+    "adaptive_sampling": True,
+    "event_memory": True,
+    "ocr_interval_ms": 2000,
+    "buffer_seconds": 120,
+    "buffer_max_frames": 300,
+    "buffer_max_mb": 128,
+    "jpeg_quality": 78,
+    "change_threshold": 1.6,
+    "last_error": "",
+    "updated_at": 0.0,
     "open_viewer_req": 0,
 }
 
@@ -63,32 +87,71 @@ def ensure_state_dir() -> Path:
     return STATE_DIR
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+@contextmanager
+def _state_lock() -> Iterator[None]:
+    """Serialize the entire read/modify/replace cycle across the MCP worker and UI."""
+    # A separate file stays stable when the JSON gets atomically replaced.
+    with _THREAD_LOCK, (ensure_state_dir() / "share.lock").open("a+b") as lock:
+        lock.seek(0)
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.005)
+        try:
+            yield
+        finally:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _atomic_write(path: Path, payload: bytes) -> None:
     ensure_state_dir()
-    tmp = path.with_suffix(f".{os.getpid()}.tmp")
-    payload = json.dumps(data, ensure_ascii=False, indent=2)
-    tmp.write_text(payload, encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_bytes(payload)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    _atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def _read_locked() -> dict[str, Any]:
+    state = DEFAULT_STATE.copy()
+    try:
+        raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            state.update(raw)
+    except (FileNotFoundError, ValueError):
+        pass
+    # An older install may have left both an active flag and cached previews.
+    if state["active"] is not True or not isinstance(state["session_id"], str) or not state["session_id"]:
+        state.update(_EMPTY_SESSION, identity={}, redaction={})
+    return state
 
 
 def read_state() -> dict[str, Any]:
-    state = dict(DEFAULT_STATE)
-    try:
-        if STATE_FILE.exists():
-            raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                state.update(raw)
-    except Exception:
-        pass
+    with _state_lock():
+        return _read_locked()
+
+
+def _save_locked(state: dict[str, Any]) -> dict[str, Any]:
+    state["updated_at"] = time.time()
+    _atomic_write_json(STATE_FILE, state)
     return state
 
 
 def write_state(updates: dict[str, Any]) -> dict[str, Any]:
-    state = read_state()
-    state.update(updates)
-    state["updated_at"] = time.time()
-    _atomic_write_json(STATE_FILE, state)
-    return state
+    with _state_lock():
+        state = _read_locked()
+        state.update(updates)
+        return _save_locked(state)
 
 
 def clamp_settings(
@@ -96,6 +159,10 @@ def clamp_settings(
     interval_ms: int | float | None = None,
     buffer_seconds: int | float | None = None,
     buffer_max_frames: int | float | None = None,
+    buffer_max_mb: int | float | None = None,
+    adaptive_sampling: bool | None = None,
+    event_memory: bool | None = None,
+    ocr_interval_ms: int | float | None = None,
     jpeg_quality: int | float | None = None,
     change_threshold: float | None = None,
 ) -> dict[str, Any]:
@@ -106,6 +173,14 @@ def clamp_settings(
         out["buffer_seconds"] = max(10, min(600, int(round(float(buffer_seconds)))))
     if buffer_max_frames is not None:
         out["buffer_max_frames"] = max(20, min(1000, int(round(float(buffer_max_frames)))))
+    if buffer_max_mb is not None:
+        out["buffer_max_mb"] = max(16, min(512, int(round(float(buffer_max_mb)))))
+    if adaptive_sampling is not None:
+        out["adaptive_sampling"] = bool(adaptive_sampling)
+    if event_memory is not None:
+        out["event_memory"] = bool(event_memory)
+    if ocr_interval_ms is not None:
+        out["ocr_interval_ms"] = max(1000, min(15000, int(round(float(ocr_interval_ms)))))
     if jpeg_quality is not None:
         out["jpeg_quality"] = max(50, min(95, int(round(float(jpeg_quality)))))
     if change_threshold is not None:
@@ -118,6 +193,10 @@ def update_settings(
     interval_ms: int | float | None = None,
     buffer_seconds: int | float | None = None,
     buffer_max_frames: int | float | None = None,
+    buffer_max_mb: int | float | None = None,
+    adaptive_sampling: bool | None = None,
+    event_memory: bool | None = None,
+    ocr_interval_ms: int | float | None = None,
     jpeg_quality: int | float | None = None,
     change_threshold: float | None = None,
 ) -> dict[str, Any]:
@@ -125,6 +204,10 @@ def update_settings(
         interval_ms=interval_ms,
         buffer_seconds=buffer_seconds,
         buffer_max_frames=buffer_max_frames,
+        buffer_max_mb=buffer_max_mb,
+        adaptive_sampling=adaptive_sampling,
+        event_memory=event_memory,
+        ocr_interval_ms=ocr_interval_ms,
         jpeg_quality=jpeg_quality,
         change_threshold=change_threshold,
     )
@@ -140,8 +223,10 @@ def set_sharing(
     monitor_index: int | None = None,
     label: str | None = None,
     interval_ms: int | None = None,
+    identity: dict[str, Any] | None = None,
+    redaction: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    updates: dict[str, Any] = {"active": bool(active)}
+    updates: dict[str, Any] = {}
     if mode is not None:
         updates["mode"] = mode
     if hwnd is not None:
@@ -154,65 +239,121 @@ def set_sharing(
         updates["label"] = str(label)
     if interval_ms is not None:
         updates.update(clamp_settings(interval_ms=interval_ms))
-    return write_state(updates)
+    with _state_lock():
+        state = _read_locked()
+        if active and state["active"] and state["redaction"]:
+            raise RuntimeError("請先停止目前的遮罩分享，再選擇新的分享來源。")
+        state.update(updates)
+        _clear_session_locked(state)
+        if active:
+            if state["last_error"]:
+                _save_locked(state)
+                raise RuntimeError(state["last_error"])
+            state.update(
+                active=True,
+                session_id=uuid.uuid4().hex,
+                identity=dict(identity or {}),
+                redaction=dict(redaction or {}),
+            )
+        return _save_locked(state)
 
 
-def stop_sharing() -> dict[str, Any]:
-    return write_state({"active": False, "buffer_count": 0, "buffer_span_sec": 0.0})
+def _clear_session_locked(state: dict[str, Any], last_error: str = "") -> None:
+    state.update(_EMPTY_SESSION, identity={}, redaction={}, last_error=last_error)
+    failed = []
+    for path in (LATEST_IMAGE_FILE, LATEST_TIMELINE_FILE):
+        # Windows may briefly hold the file open during viewer refresh.
+        for attempt in range(5):
+            try:
+                path.unlink(missing_ok=True)
+                break
+            except OSError:
+                if attempt == 4:
+                    failed.append(path.name)
+                else:
+                    time.sleep(0.02)
+    if failed:
+        state["last_error"] = f"{last_error} 無法清除暫存影像：{', '.join(failed)}。".strip()
 
 
-def update_buffer_stats(buffer_count: int, buffer_span_sec: float) -> None:
-    st = read_state()
-    if not st.get("active"):
-        return
-    if int(st.get("buffer_count", 0)) == int(buffer_count) and abs(float(st.get("buffer_span_sec", 0.0)) - float(buffer_span_sec)) < 0.4:
-        return
-    write_state({"buffer_count": int(buffer_count), "buffer_span_sec": round(float(buffer_span_sec), 1)})
+def stop_sharing(*, session_id: str | None = None, last_error: str = "") -> dict[str, Any]:
+    """A delayed capture error must never stop a newer share."""
+    with _state_lock():
+        state = _read_locked()
+        if session_id is not None and state["session_id"] != session_id:
+            return state
+        _clear_session_locked(state, last_error)
+        return _save_locked(state)
 
 
-def record_timeline(image_bytes: bytes, summary: str = "") -> Path:
-    ensure_state_dir()
-    tmp = LATEST_TIMELINE_FILE.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_bytes(image_bytes)
-    os.replace(tmp, LATEST_TIMELINE_FILE)
-    now = time.time()
-    state = read_state()
-    write_state(
-        {
-            "last_capture_at": now,
-            "capture_count": int(state.get("capture_count", 0)) + 1,
-            "last_sent_kind": "timeline",
-            "last_sent_path": str(LATEST_TIMELINE_FILE),
-            "last_sent_summary": summary or "時間軸連環圖",
-            "last_sent_at": now,
-        }
-    )
-    return LATEST_TIMELINE_FILE
+def update_buffer_stats(
+    buffer_count: int,
+    buffer_span_sec: float,
+    *,
+    session_id: str,
+    buffer_bytes: int = 0,
+    last_error: str = "",
+    event_count: int | None = None,
+    ocr_lang: str | None = None,
+) -> None:
+    with _state_lock():
+        state = _read_locked()
+        if not state["active"] or state["session_id"] != session_id:
+            return
+        next_events = state["event_count"] if event_count is None else int(event_count)
+        next_lang = state["ocr_lang"] if ocr_lang is None else str(ocr_lang)
+        if (
+            state["buffer_count"] == buffer_count
+            and abs(state["buffer_span_sec"] - buffer_span_sec) < 0.4
+            and state["buffer_bytes"] == buffer_bytes
+            and state["last_error"] == last_error
+            and state["event_count"] == next_events
+            and state["ocr_lang"] == next_lang
+        ):
+            return
+        state.update(
+            buffer_count=int(buffer_count),
+            buffer_span_sec=round(float(buffer_span_sec), 1),
+            buffer_bytes=int(buffer_bytes),
+            last_error=last_error,
+            event_count=next_events,
+            ocr_lang=next_lang,
+        )
+        _save_locked(state)
 
 
-def record_capture(image_bytes: bytes, summary: str = "") -> Path:
-    ensure_state_dir()
-    tmp = LATEST_IMAGE_FILE.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_bytes(image_bytes)
-    os.replace(tmp, LATEST_IMAGE_FILE)
-    now = time.time()
-    state = read_state()
-    write_state(
-        {
-            "last_capture_at": now,
-            "capture_count": int(state.get("capture_count", 0)) + 1,
-            "last_sent_kind": "single",
-            "last_sent_path": str(LATEST_IMAGE_FILE),
-            "last_sent_summary": summary or "單張即時畫面",
-            "last_sent_at": now,
-        }
-    )
-    return LATEST_IMAGE_FILE
+def _record(image_bytes: bytes, summary: str, session_id: str, kind: str, path: Path) -> Path:
+    with _state_lock():
+        state = _read_locked()
+        if not state["active"] or state["session_id"] != session_id:
+            raise RuntimeError("分享已停止或已切換來源，已捨棄本次影像。")
+        _atomic_write(path, image_bytes)
+        now = time.time()
+        state.update(
+            last_capture_at=now,
+            capture_count=int(state["capture_count"]) + 1,
+            last_sent_kind=kind,
+            last_sent_path=str(path),
+            last_sent_summary=summary,
+            last_sent_at=now,
+        )
+        _save_locked(state)
+    return path
+
+
+def record_timeline(image_bytes: bytes, summary: str = "", *, session_id: str) -> Path:
+    return _record(image_bytes, summary or "時間軸連環圖", session_id, "timeline", LATEST_TIMELINE_FILE)
+
+
+def record_capture(image_bytes: bytes, summary: str = "", *, session_id: str) -> Path:
+    return _record(image_bytes, summary or "單張即時畫面", session_id, "single", LATEST_IMAGE_FILE)
 
 
 def request_open_viewer() -> dict[str, Any]:
-    state = read_state()
-    return write_state({"open_viewer_req": int(state.get("open_viewer_req", 0)) + 1})
+    with _state_lock():
+        state = _read_locked()
+        state["open_viewer_req"] = int(state["open_viewer_req"]) + 1
+        return _save_locked(state)
 
 
 def write_ui_info(pid: int, hwnd: int = 0) -> None:
@@ -263,17 +404,23 @@ def _pid_alive(pid: int) -> bool:
         _kernel32.CloseHandle(handle)
 
 
-def focus_existing_ui() -> bool:
-    """Return True if an existing control bar process is alive (and bring it to front)."""
+def current_ui_hwnd() -> int:
+    """Require a live control bar, even if the OS has recycled a stale PID."""
     info = read_ui_info()
     pid = int(info.get("pid", 0))
     hwnd = int(info.get("hwnd", 0))
-    if not _pid_alive(pid):
+    owner = wt.DWORD()
+    if not hwnd or not _user32.IsWindow(hwnd):
+        return 0
+    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+    return hwnd if owner.value == pid and _pid_alive(pid) else 0
+
+
+def focus_existing_ui() -> bool:
+    """Return True if an existing control bar process is alive (and bring it to front)."""
+    hwnd = current_ui_hwnd()
+    if not hwnd:
         return False
-    if hwnd:
-        if _user32.IsWindow(wt.HWND(hwnd)):
-            SW_RESTORE = 9
-            _user32.ShowWindow(wt.HWND(hwnd), SW_RESTORE)
-            _user32.SetForegroundWindow(wt.HWND(hwnd))
-            return True
+    _user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    _user32.SetForegroundWindow(hwnd)
     return True

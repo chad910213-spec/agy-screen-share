@@ -15,6 +15,9 @@ if (-not $pythonCmd) {
 $pythonExe = (& $pythonCmd.Source -c "import sys; print(sys.executable)").Trim()
 $pythonVer = (& $pythonExe -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')").Trim()
 Write-Host "偵測到 Python $pythonVer : $pythonExe" -ForegroundColor Green
+if ([version]$pythonVer -lt [version]'3.10') {
+    throw "請先升級至 Python 3.10 或更新版本。"
+}
 
 # 2. Verify Pillow (install if missing)
 $hasPillow = $true
@@ -35,7 +38,7 @@ if (-not $hasPillow) {
 # 3. Verify Tkinter
 & $pythonExe -c "import tkinter" 2>$null
 if ($LASTEXITCODE -ne 0) {
-    Write-Warning "目前 Python 缺少 tkinter，懸浮控制列可能無法開啟（MCP 截圖功能仍可使用）。"
+    throw "目前 Python 缺少 tkinter。請安裝含 Tcl/Tk 的 Python，控制列啟動後才能分享。"
 }
 
 # 4. Copy plugin files to %USERPROFILE%\.gemini\config\plugins\screen-share

@@ -5,10 +5,12 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import io
+import math
 import os
 import sys
 import time
 import tkinter as tk
+from collections import Counter
 from tkinter import messagebox, ttk
 from typing import Any
 
@@ -18,16 +20,17 @@ _user32.GetParent.restype = wt.HWND
 
 from PIL import Image, ImageTk
 
+from redaction import source_box
 from share_state import (
     LATEST_IMAGE_FILE,
     LATEST_TIMELINE_FILE,
     clear_ui_info,
+    current_ui_hwnd,
     focus_existing_ui,
     read_state,
     set_sharing,
     stop_sharing,
     update_settings,
-    write_state,
     write_ui_info,
 )
 
@@ -41,6 +44,7 @@ INTERVAL_OPTIONS = [
 ]
 from win_capture import (
     OWN_BAR_TITLE,
+    bind_target,
     capture_target,
     enable_dpi_awareness,
     encode_jpeg,
@@ -75,6 +79,9 @@ def _top_hwnd(widget: tk.Misc) -> int:
 
 class ShareBarApp:
     def __init__(self) -> None:
+        previous = read_state()
+        if previous["active"] and not current_ui_hwnd():
+            stop_sharing(session_id=previous["session_id"], last_error="先前控制列已關閉，請重新開始分享。")
         self.root = tk.Tk()
         self.root.title(OWN_BAR_TITLE)
         self.root.configure(bg=BG)
@@ -93,6 +100,7 @@ class ShareBarApp:
         self.agy_view_mode = "auto"  # "auto" | "single" | "timeline"
         self.settings_win: tk.Toplevel | None = None
         self.last_sent_at = 0.0
+        self.session_id = ""
         self.last_viewer_req = int(read_state().get("open_viewer_req") or 0)
         self._drag_x = 0
         self._drag_y = 0
@@ -216,7 +224,7 @@ class ShareBarApp:
         self.toggle_btn = self._make_btn(top_row, "開始分享", self._toggle_share, bg=BLUE, padx=12)
         self.toggle_btn.pack(side="left", padx=(0, 6))
 
-        self.preview_btn = self._make_btn(top_row, "預覽一幀", self._preview_frame, padx=10)
+        self.preview_btn = self._make_btn(top_row, "預覽與遮罩", self._preview_frame, padx=10)
         self.preview_btn.pack(side="left", padx=(0, 6))
 
         self.agy_btn = self._make_btn(top_row, "AGY 視角", self._open_agy_viewer, padx=10)
@@ -293,12 +301,13 @@ class ShareBarApp:
                 {
                     "mode": "monitor",
                     "monitor_index": m["index"],
+                    "identity": m["identity"],
                     "hwnd": 0,
                     "title": "",
                     "label": m["label"],
                 }
             )
-        if len(monitors) > 1:
+        if monitors:
             items.append(
                 {
                     "mode": "all",
@@ -317,6 +326,7 @@ class ShareBarApp:
                     "mode": "window",
                     "monitor_index": 1,
                     "hwnd": win["hwnd"],
+                    "identity": win["identity"],
                     "title": title,
                     "label": f"[視窗] {short}{suffix}",
                 }
@@ -327,19 +337,25 @@ class ShareBarApp:
         prev = self._selected_target()
         self.targets = self._build_target_list()
         labels = [t["label"] for t in self.targets]
+        # Tk resolves identical (including truncated) labels to the first row.
+        counts = Counter(labels)
+        labels = [f"{s} (#{t['hwnd']})" if counts[s] > 1 else s for s, t in zip(labels, self.targets)]
         self.combo["values"] = labels
         if not labels:
             self.target_var.set("")
             return
 
-        selected_idx = 0
+        selected_idx = -1
         if preserve_state:
             st = read_state()
             selected_idx = self._find_matching_index(st)
         elif prev:
             selected_idx = self._find_matching_index(prev)
 
-        self.combo.current(selected_idx)
+        if selected_idx < 0:
+            self.target_var.set("")
+        else:
+            self.combo.current(selected_idx)
 
     def _find_matching_index(self, ref: dict[str, Any]) -> int:
         mode = ref.get("mode")
@@ -348,14 +364,14 @@ class ShareBarApp:
                 continue
             if mode == "all":
                 return idx
+            if ref.get("identity") and ref["identity"] != t.get("identity"):
+                continue
             if mode == "monitor" and int(t["monitor_index"]) == int(ref.get("monitor_index", 1)):
                 return idx
             if mode == "window":
                 if ref.get("hwnd") and int(t["hwnd"]) == int(ref["hwnd"]):
                     return idx
-                if ref.get("title") and t["title"] == ref["title"]:
-                    return idx
-        return 0
+        return -1
 
     def _selected_target(self) -> dict[str, Any] | None:
         idx = self.combo.current()
@@ -367,13 +383,12 @@ class ShareBarApp:
         idx = self.interval_combo.current()
         if 0 <= idx < len(INTERVAL_OPTIONS):
             return INTERVAL_OPTIONS[idx][1]
-        return 800
+        return int(read_state()["interval_ms"])
 
     def _on_interval_selected(self, _event: Any = None) -> None:
         ms = self._selected_interval_ms()
-        new_st = write_state({"interval_ms": ms})
-        self.last_state_ts = float(new_st.get("updated_at", 0.0))
-        self._apply_state_to_ui(new_st)
+        update_settings(interval_ms=ms)
+        self._sync_from_state(force=True)
 
     def _on_target_selected(self, _event: Any = None) -> None:
         target = self._selected_target()
@@ -381,41 +396,31 @@ class ShareBarApp:
             return
         st = read_state()
         if st.get("active"):
-            new_st = set_sharing(
-                active=True,
-                mode=target["mode"],
-                hwnd=target["hwnd"],
-                title=target["title"],
-                monitor_index=target["monitor_index"],
-                label=target["label"],
-                interval_ms=self._selected_interval_ms(),
+            self._start_target(target)
+
+    def _start_target(self, target: dict[str, Any], redaction: dict[str, Any] | None = None) -> None:
+        try:
+            identity = bind_target(target)
+            set_sharing(
+                active=True, mode=target["mode"], hwnd=target["hwnd"], title=target["title"],
+                monitor_index=target["monitor_index"], label=target["label"], identity=identity,
+                interval_ms=self._selected_interval_ms(), redaction=redaction,
             )
-            self.last_state_ts = float(new_st.get("updated_at", 0.0))
-            self._apply_state_to_ui(new_st)
+        except RuntimeError as exc:
+            messagebox.showwarning(OWN_BAR_TITLE, str(exc), parent=self.root)
+        self._sync_from_state(force=True)
 
     def _toggle_share(self) -> None:
         st = read_state()
         if st.get("active"):
-            new_st = stop_sharing()
+            stop_sharing()
+            self._sync_from_state(force=True)
         else:
             target = self._selected_target()
             if not target:
-                self._refresh_targets(False)
-                target = self._selected_target()
-            if not target:
-                messagebox.showwarning(OWN_BAR_TITLE, "找不到可分享的視窗或螢幕。")
+                messagebox.showwarning(OWN_BAR_TITLE, "請先重新選擇要分享的視窗或螢幕。")
                 return
-            new_st = set_sharing(
-                active=True,
-                mode=target["mode"],
-                hwnd=target["hwnd"],
-                title=target["title"],
-                monitor_index=target["monitor_index"],
-                label=target["label"],
-                interval_ms=self._selected_interval_ms(),
-            )
-        self.last_state_ts = float(new_st.get("updated_at", 0.0))
-        self._apply_state_to_ui(new_st)
+            self._start_target(target)
 
     def _toggle_compact(self) -> None:
         self.compact = not self.compact
@@ -433,7 +438,9 @@ class ShareBarApp:
         write_ui_info(os.getpid(), hwnd)
 
     def _preview_frame(self) -> None:
-        target = self._selected_target()
+        st = read_state()
+        active = st["active"]
+        target = st if active else self._selected_target()
         if not target:
             messagebox.showwarning(OWN_BAR_TITLE, "請先選擇要預覽的視窗或螢幕。")
             return
@@ -445,7 +452,7 @@ class ShareBarApp:
             messagebox.showerror(OWN_BAR_TITLE, f"無法預覽畫面：\n{exc}")
             return
 
-        # Fit comfortably within 960x580
+        source_size = img.size
         preview_img.thumbnail((960, 580), Image.Resampling.LANCZOS)
 
         if self.preview_win and self.preview_win.winfo_exists():
@@ -458,19 +465,71 @@ class ShareBarApp:
         win.attributes("-topmost", True)
         self.preview_photo = ImageTk.PhotoImage(preview_img)
 
-        lbl = tk.Label(win, image=self.preview_photo, bg=BG, bd=0)
-        lbl.pack(padx=10, pady=(10, 6))
+        canvas = tk.Canvas(
+            win, width=preview_img.width, height=preview_img.height,
+            cursor="arrow" if active else "crosshair", highlightthickness=0, bd=0, bg=BG,
+        )
+        canvas.pack(padx=10, pady=(10, 6))
+        canvas.create_image(0, 0, anchor="nw", image=self.preview_photo)
 
         foot = tk.Frame(win, bg=BG)
         foot.pack(fill="x", padx=10, pady=(0, 10))
-        tk.Label(
-            foot,
-            text=f"來源：{meta['label']} ｜ 傳送尺寸：{w}x{h} ｜ 這就是 AGY 看到的畫面",
-            bg=BG,
-            fg=MUTED,
-            font=("Microsoft JhengHei UI", 8),
-        ).pack(side="left")
+        hint = tk.Label(foot, bg=BG, fg=TEXT, font=("Microsoft JhengHei UI", 9))
+        hint.pack(side="left", padx=(0, 10))
         self._make_btn(foot, "關閉預覽", win.destroy, padx=10, pady=3).pack(side="right")
+        if active:
+            hint.configure(text=f"預覽 {w}×{h} ｜ 需修改遮罩時，請先停止分享")
+        else:
+            # Prevent starting an unmasked share from the toolbar behind the editor.
+            win.grab_set()
+            boxes: list[list[int]] = []
+            start = (0, 0)
+
+            def begin(event: tk.Event) -> None:
+                nonlocal start
+                start = event.x, event.y
+
+            def drag(event: tk.Event) -> None:
+                canvas.delete("draft")
+                canvas.create_rectangle(*start, event.x, event.y, fill="black", outline="", tags="draft")
+
+            def finish(event: tk.Event) -> None:
+                canvas.delete("draft")
+                box = source_box(start, (event.x, event.y), preview_img.size, source_size)
+                if box:
+                    boxes.append(box)
+                    canvas.create_rectangle(*start, event.x, event.y, fill="black", outline="", tags=f"mask{len(boxes)}")
+                    update_hint()
+
+            def undo() -> None:
+                if boxes:
+                    canvas.delete(f"mask{len(boxes)}")
+                    boxes.pop()
+                    update_hint()
+
+            def share_masked() -> None:
+                if boxes:
+                    self._start_target(target, {"size": list(source_size), "boxes": boxes})
+
+            def update_hint() -> None:
+                hint.configure(text=f"拖曳框選遮罩（{len(boxes)}）｜ 僅本次有效，位置固定")
+                share.configure(state="normal" if boxes else "disabled")
+                remove.configure(state="normal" if boxes else "disabled")
+
+            canvas.bind("<ButtonPress-1>", begin)
+            canvas.bind("<B1-Motion>", drag)
+            canvas.bind("<ButtonRelease-1>", finish)
+            share = self._make_btn(foot, "套用遮罩並分享", share_masked, bg=BLUE, pady=3)
+            share.pack(side="right", padx=6)
+            remove = self._make_btn(foot, "復原", undo, pady=3)
+            remove.pack(side="right")
+            update_hint()
+
+        def release_preview(event: tk.Event) -> None:
+            if event.widget == win:
+                self.preview_photo = None
+
+        win.bind("<Destroy>", release_preview)
 
         exclude_window_from_capture(_top_hwnd(win))
 
@@ -549,27 +608,18 @@ class ShareBarApp:
         st = read_state()
         mode = self.agy_view_mode
         target_path = None
-        if mode == "single" and LATEST_IMAGE_FILE.exists():
-            target_path = LATEST_IMAGE_FILE
-            desc = "檢視：最新單張畫面"
-        elif mode == "timeline" and LATEST_TIMELINE_FILE.exists():
-            target_path = LATEST_TIMELINE_FILE
-            desc = "檢視：最新時間軸連環圖"
-        else:
-            raw_path = str(st.get("last_sent_path") or "")
-            if raw_path and os.path.exists(raw_path):
-                target_path = raw_path
-            elif LATEST_IMAGE_FILE.exists():
-                target_path = LATEST_IMAGE_FILE
-            elif LATEST_TIMELINE_FILE.exists():
-                target_path = LATEST_TIMELINE_FILE
-            desc = str(st.get("last_sent_summary") or "最新畫面")
+        if st["active"] and st["last_sent_at"]:
+            kind = st["last_sent_kind"] if mode == "auto" else mode
+            target_path = LATEST_TIMELINE_FILE if kind == "timeline" else LATEST_IMAGE_FILE
+            desc = "最新時間軸連環圖" if kind == "timeline" else "最新單張畫面"
+            if kind == st["last_sent_kind"]:
+                desc = st["last_sent_summary"]
 
-        if not target_path:
+        if not target_path or not target_path.exists():
             self.agy_photo = None
             self.agy_img_lbl.configure(
                 image="",
-                text="AGY 尚未讀取任何畫面。\n開始分享並開口問 AGY「幫我看畫面」後，這裡會立即顯示它實際看到的畫面。",
+                text="本次分享尚未送出這類畫面。",
                 width=72,
                 height=18,
             )
@@ -577,15 +627,19 @@ class ShareBarApp:
             return
 
         try:
-            with Image.open(target_path) as im:
+            with Image.open(io.BytesIO(target_path.read_bytes())) as im:
                 view_img = im.convert("RGB")
             view_img.thumbnail((880, 520), Image.Resampling.LANCZOS)
+            if read_state()["session_id"] != st["session_id"]:
+                return
             self.agy_photo = ImageTk.PhotoImage(view_img)
             self.agy_img_lbl.configure(image=self.agy_photo, text="", width=0, height=0)
-            sent_at = float(st.get("last_sent_at") or os.path.getmtime(target_path))
+            sent_at = os.path.getmtime(target_path)
             ts = time.strftime("%H:%M:%S", time.localtime(sent_at))
             self.agy_info_lbl.configure(text=f"AGY 於 {ts} 看到：{desc}")
         except Exception as exc:
+            self.agy_photo = None
+            self.agy_img_lbl.configure(image="", text="無法載入畫面", width=72, height=18)
             self.agy_info_lbl.configure(text=f"讀取畫面失敗：{exc}")
 
     def _open_settings(self) -> None:
@@ -613,7 +667,11 @@ class ShareBarApp:
             font=("Microsoft JhengHei UI", 10, "bold"),
         ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 12))
 
-        interval_var = tk.StringVar(value=f"{int(st.get('interval_ms') or 800) / 1000:.1f}")
+        interval_var = tk.StringVar(value=f"{st['interval_ms'] / 1000:g}")
+        adaptive_var = tk.BooleanVar(value=st["adaptive_sampling"])
+        event_mem_var = tk.BooleanVar(value=bool(st.get("event_memory", True)))
+        ocr_iv_var = tk.StringVar(value=f"{int(st.get('ocr_interval_ms') or 2000) / 1000:g}")
+        max_mb_var = tk.StringVar(value=str(st["buffer_max_mb"]))
         buf_sec_var = tk.StringVar(value=str(int(st.get("buffer_seconds") or 120)))
         max_frames_var = tk.StringVar(value=str(int(st.get("buffer_max_frames") or 300)))
         quality_var = tk.StringVar(value=str(int(st.get("jpeg_quality") or 78)))
@@ -645,7 +703,8 @@ class ShareBarApp:
                 iv = max(0.2, min(5.0, float(interval_var.get())))
                 needed = int(min(1000, round(sec / iv)))
                 warn = f"（建議至少 {needed} 幀以覆蓋 {int(sec)} 秒）" if frames < needed else ""
-                est_var.set(f"預估記憶體上限：約 {est_mb:.1f} MB RAM {warn}")
+                cap = max(16, min(512, int(max_mb_var.get())))
+                est_var.set(f"預估 JPEG 緩衝約 {min(cap, est_mb):.1f} MiB（上限 {cap} MiB）{warn}")
             except Exception:
                 est_var.set("請輸入有效數字")
 
@@ -702,22 +761,45 @@ class ShareBarApp:
             row=5, column=0, sticky="w", pady=6
         )
         _make_entry(body, threshold_var).grid(row=5, column=1, sticky="w", padx=(6, 8), pady=6)
-        tk.Label(body, text="越小越敏感，靜止時仍會每 3 秒保底一幀", bg=BG, fg=MUTED, font=("Microsoft JhengHei UI", 8)).grid(
+        tk.Label(body, text="越小越敏感，靜止時仍會定期留幀", bg=BG, fg=MUTED, font=("Microsoft JhengHei UI", 8)).grid(
             row=5, column=2, sticky="w", pady=6
         )
 
-        # Row 6: Live RAM estimate
+        tk.Label(body, text="JPEG 上限 (MiB)：", bg=BG, fg=TEXT, font=("Microsoft JhengHei UI", 9)).grid(
+            row=6, column=0, sticky="w", pady=6
+        )
+        _make_entry(body, max_mb_var).grid(row=6, column=1, sticky="w", padx=(6, 8), pady=6)
+        tk.Label(body, text="16–512，超出上限時移除最舊影格", bg=BG, fg=MUTED, font=("Microsoft JhengHei UI", 8)).grid(
+            row=6, column=2, sticky="w", pady=6
+        )
+        tk.Checkbutton(
+            body, text="動態取樣（閒置時放慢，偵測到分享範圍內的滑鼠點擊時加快）",
+            variable=adaptive_var, bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT,
+            selectcolor=SURFACE, font=("Microsoft JhengHei UI", 9),
+        ).grid(row=7, column=0, columnspan=3, sticky="w", pady=6)
+        tk.Checkbutton(
+            body, text="背景事件記憶（本機離線 WinRT OCR，支援 0 圖 Token 搜尋過去畫面文字）",
+            variable=event_mem_var, bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT,
+            selectcolor=SURFACE, font=("Microsoft JhengHei UI", 9),
+        ).grid(row=8, column=0, columnspan=3, sticky="w", pady=4)
+        tk.Label(body, text="事件記憶間隔（秒）：", bg=BG, fg=TEXT, font=("Microsoft JhengHei UI", 9)).grid(
+            row=9, column=0, sticky="w", pady=4
+        )
+        _make_entry(body, ocr_iv_var).grid(row=9, column=1, sticky="w", padx=(6, 8), pady=4)
+        tk.Label(body, text="1–15 秒，點擊或大幅變動時會優先記錄", bg=BG, fg=MUTED, font=("Microsoft JhengHei UI", 8)).grid(
+            row=9, column=2, sticky="w", pady=4
+        )
         tk.Label(
             body, textvariable=est_var, bg=BG, fg="#60a5fa", font=("Microsoft JhengHei UI", 8), anchor="w"
-        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(8, 4))
+        ).grid(row=10, column=0, columnspan=3, sticky="w", pady=(8, 4))
 
-        for var in (interval_var, buf_sec_var, max_frames_var, quality_var):
+        for var in (interval_var, buf_sec_var, max_frames_var, quality_var, max_mb_var):
             var.trace_add("write", _update_estimate)
         _update_estimate()
 
         # Footer buttons
         foot = tk.Frame(body, bg=BG)
-        foot.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        foot.grid(row=11, column=0, columnspan=3, sticky="ew", pady=(10, 0))
 
         def _restore_defaults() -> None:
             interval_var.set("0.8")
@@ -725,6 +807,10 @@ class ShareBarApp:
             max_frames_var.set("300")
             quality_var.set("78")
             threshold_var.set("1.6")
+            max_mb_var.set("128")
+            adaptive_var.set(True)
+            event_mem_var.set(True)
+            ocr_iv_var.set("2")
 
         def _save_and_apply() -> None:
             try:
@@ -733,24 +819,26 @@ class ShareBarApp:
                 frames = int(float(max_frames_var.get()))
                 q = int(float(quality_var.get()))
                 thr = float(threshold_var.get())
+                mb = int(max_mb_var.get())
+                ocr_ms = float(ocr_iv_var.get()) * 1000.0
+                if not math.isfinite(iv_ms) or not math.isfinite(thr) or not math.isfinite(ocr_ms):
+                    raise ValueError
             except Exception:
                 messagebox.showwarning("設定格式錯誤", "請確認所有欄位都是有效的數字。", parent=win)
                 return
 
-            new_st = update_settings(
+            update_settings(
                 interval_ms=iv_ms,
                 buffer_seconds=sec,
                 buffer_max_frames=frames,
                 jpeg_quality=q,
                 change_threshold=thr,
+                adaptive_sampling=adaptive_var.get(),
+                event_memory=event_mem_var.get(),
+                ocr_interval_ms=ocr_ms,
+                buffer_max_mb=mb,
             )
-            self.last_state_ts = float(new_st.get("updated_at", 0.0))
-            self._apply_state_to_ui(new_st)
-            interval_var.set(f"{int(new_st.get('interval_ms') or 800) / 1000:.1f}")
-            buf_sec_var.set(str(int(new_st.get("buffer_seconds") or 120)))
-            max_frames_var.set(str(int(new_st.get("buffer_max_frames") or 300)))
-            quality_var.set(str(int(new_st.get("jpeg_quality") or 78)))
-            threshold_var.set(str(float(new_st.get("change_threshold") or 1.6)))
+            self._sync_from_state(force=True)
             win.destroy()
 
         self._make_btn(foot, "恢復預設", _restore_defaults, padx=10, pady=4).pack(side="left")
@@ -762,6 +850,13 @@ class ShareBarApp:
 
     def _apply_state_to_ui(self, state: dict[str, Any]) -> None:
         active = bool(state.get("active"))
+        if self.session_id != state["session_id"]:
+            self.session_id = state["session_id"]
+            if self.preview_win and self.preview_win.winfo_exists():
+                self.preview_win.destroy()
+            self._refresh_agy_viewer()
+        self.combo.configure(state="disabled" if state["redaction"] else "readonly")
+        self.preview_btn.configure(text="預覽一幀" if active else "預覽與遮罩")
         label = str(state.get("label") or "尚未選擇")
         short_label = label if len(label) <= 28 else label[:25] + "..."
         last_cap = float(state.get("last_capture_at") or 0.0)
@@ -778,36 +873,49 @@ class ShareBarApp:
                 if self.interval_combo.current() != idx:
                     self.interval_combo.current(idx)
                 break
+        else:
+            self.interval_var.set(f"{interval_ms / 1000:g} 秒")
 
-        sec_lbl = f"{interval_ms / 1000:.1f}s"
+        sec_lbl = f"{interval_ms / 1000:g}s"
+        sampling = ("動態 " if state["adaptive_sampling"] else "固定 ") + sec_lbl
+        error = state["last_error"]
         if active:
-            self.dot.configure(fg=GREEN)
-            self.status_lbl.configure(text="連貫錄幀中", fg=GREEN)
+            masks = len(state["redaction"].get("boxes", []))
+            status = f"遮罩 {masks} 區" if masks else "分享中"
+            color = "#fbbf24" if error else GREEN
+            self.dot.configure(fg=color)
+            self.status_lbl.configure(text="擷取暫停" if error else status, fg=color)
             self.toggle_btn.configure(text="停止分享", bg=RED, activebackground=RED_HOVER)
             self.compact_frame.configure(highlightbackground=GREEN)
-            self.compact_dot.configure(fg=GREEN)
-            self.compact_lbl.configure(text=f"錄幀中({sec_lbl})：{short_label}")
+            self.compact_dot.configure(fg=color)
+            self.compact_lbl.configure(text=f"{'擷取暫停' if error else status} ｜ {short_label}")
             self.compact_stop_btn.configure(text="停止分享", bg=RED, activebackground=RED_HOVER)
+            ev_count = int(state.get("event_count") or 0)
+            ev_tag = f" ・ 事件 {ev_count} 筆" if ev_count else ""
             buf_text = (
-                f"緩衝 {buf_count}/{buf_max_frames} 幀（涵蓋 {buf_span:.1f}s / 上限 {buf_sec_limit}s）"
+                f"{buf_count}/{buf_max_frames} 幀 ・ {buf_span:.1f}s ・ "
+                f"{state['buffer_bytes']/1048576:.1f}/{state['buffer_max_mb']} MiB{ev_tag}"
                 if buf_count
                 else "背景錄幀啟動中…"
             )
-            if last_cap > 0:
+            if error:
+                self.info_lbl.configure(text=error[:85], fg=color)
+            elif last_cap > 0:
                 ts = time.strftime("%H:%M:%S", time.localtime(last_cap))
-                self.info_lbl.configure(text=f"每 {sec_lbl} 採樣 ｜ {buf_text} ｜ AGY 上次查看：{ts}（累計 {count} 次）")
+                self.info_lbl.configure(text=f"{sampling} ｜ {buf_text} ｜ AGY 上次查看 {ts}（累計 {count} 次）", fg=MUTED)
             else:
-                self.info_lbl.configure(text=f"每 {sec_lbl} 採樣 ｜ {buf_text} ｜ 直接講「這個／剛才這裡」即可查看連貫過程")
+                self.info_lbl.configure(text=f"{sampling} ｜ {buf_text} ｜ 可詢問「滑鼠指的這裡」或「剛才發生什麼」", fg=MUTED)
         else:
             self.dot.configure(fg=MUTED)
             self.status_lbl.configure(text="未分享", fg=TEXT)
             self.toggle_btn.configure(text="開始分享", bg=BLUE, activebackground=BLUE_HOVER)
             self.compact_frame.configure(highlightbackground=BORDER)
             self.compact_dot.configure(fg=MUTED)
-            self.compact_lbl.configure(text="AGY 未分享")
+            self.compact_lbl.configure(text="已停止，請展開查看原因" if error else "AGY 未分享")
             self.compact_stop_btn.configure(text="開始分享", bg=BLUE, activebackground=BLUE_HOVER)
             self.info_lbl.configure(
-                text=f"目前間隔 {sec_lbl} ｜ 緩衝上限 {buf_sec_limit}s / {buf_max_frames} 幀 ｜ 點「設定」可自訂"
+                text=error[:85] or f"{sampling} ｜ 緩衝上限 {buf_sec_limit}s / {buf_max_frames} 幀 ｜ 需要遮住敏感資訊時，請先按「預覽與遮罩」",
+                fg="#fbbf24" if error else MUTED,
             )
 
     def _sync_from_state(self, force: bool = False) -> None:
@@ -818,7 +926,7 @@ class ShareBarApp:
         self.last_state_ts = ts
         if st.get("active"):
             idx = self._find_matching_index(st)
-            if idx == 0 and st.get("mode") == "window":
+            if idx < 0:
                 self._refresh_targets(preserve_state=True)
             elif 0 <= idx < len(self.targets):
                 self.combo.current(idx)
@@ -835,15 +943,18 @@ class ShareBarApp:
     def _poll_state(self) -> None:
         try:
             self._sync_from_state(force=False)
-        except Exception:
-            pass
+        except Exception as exc:
+            self.info_lbl.configure(text=f"無法同步分享狀態：{exc}", fg="#fbbf24")
         self.root.after(500, self._poll_state)
 
     def _on_close(self) -> None:
         try:
-            stop_sharing()
-        except Exception:
-            pass
+            stopped = stop_sharing()
+            if stopped["last_error"]:
+                messagebox.showwarning(OWN_BAR_TITLE, stopped["last_error"])
+        except Exception as exc:
+            messagebox.showerror(OWN_BAR_TITLE, f"停止分享失敗：{exc}")
+            return
         clear_ui_info(os.getpid())
         self.root.destroy()
 
