@@ -1,11 +1,11 @@
 {
   "name": "screen-share",
   "displayName": "Screen Share",
-  "version": "2.3.1",
-  "description": "Windows screen sharing for Antigravity Voice mode with privacy masks, native cursor detail, adaptive capture, pinned review, and offline WinRT OCR event memory.",
+  "version": "2.4.1",
+  "description": "Windows screen sharing for Antigravity with focused demo recaps, privacy masks, adaptive capture, pinned review and offline WinRT OCR event memory.",
   "suggestedPrompts": [
     "打開螢幕分享控制列，我想跟你邊開語音邊看畫面",
-    "幫我從事件記憶搜尋剛才幾分鐘出現過的錯誤或字幕",
+    "回顧剛才 15 秒的操作，找出點擊後閃過的訊息並放大確認",
     "幫我看清楚滑鼠指的那行程式碼"
   ]
 }

@@ -78,6 +78,31 @@ class ShareBarTests(unittest.TestCase):
         self.app._toggle_share()
         self.assertFalse(ss.read_state()["active"])
 
+    def test_demo_preset_requires_save(self):
+        previous = ss.update_settings(
+            interval_ms=1350, adaptive_sampling=False, event_memory=False,
+            buffer_max_frames=80, change_threshold=2.4, ocr_interval_ms=9000,
+        )
+        self.app._open_settings()
+        dialog = self.app.settings_win
+        button(dialog, "即時演示").invoke()
+        self.assertEqual(ss.read_state(), previous)
+        button(dialog, "取消").invoke()
+        self.assertEqual(ss.read_state(), previous)
+
+        self.app._open_settings()
+        dialog = self.app.settings_win
+        button(dialog, "即時演示").invoke()
+        button(dialog, "套用並儲存").invoke()
+        stored = ss.read_state()
+        expected = dict(
+            interval_ms=200, buffer_seconds=60, buffer_max_frames=300, buffer_max_mb=256,
+            adaptive_sampling=True, event_memory=True, ocr_interval_ms=1000,
+            change_threshold=1.6, jpeg_quality=82,
+        )
+        self.assertEqual({key: stored[key] for key in expected}, expected)
+        self.assertFalse(stored["active"])
+
     def test_preview_mask_and_stop(self):
         # Withdrawn windows don't receive OS events. Invoke the registered callbacks.
         handlers = {}
@@ -99,3 +124,22 @@ class ShareBarTests(unittest.TestCase):
         self.app._toggle_share()
         self.assertEqual(str(self.app.combo.cget("state")), "readonly")
         self.assertFalse(ss.read_state()["active"])
+
+    def test_duration_auto_tunes_other_settings_and_allows_manual_override(self):
+        self.assertEqual(ss.recommended_event_limit(600), 2400)
+        rec = ss.recommend_settings_for_duration(600)
+        self.assertEqual(rec["interval_ms"], 800)
+        self.assertGreaterEqual(rec["buffer_max_frames"], 850)
+        self.assertGreaterEqual(rec["buffer_max_mb"], 256)
+
+        self.app._open_settings()
+        dialog = self.app.settings_win
+        button(dialog, "600s").invoke()
+        # User can still manually override sampling interval afterward
+        button(dialog, "0.5s").invoke()
+        button(dialog, "套用並儲存").invoke()
+        stored = ss.read_state()
+        self.assertEqual(stored["buffer_seconds"], 600)
+        self.assertEqual(stored["interval_ms"], 500)
+        self.assertEqual(stored["buffer_max_frames"], rec["buffer_max_frames"])
+        self.assertEqual(stored["buffer_max_mb"], rec["buffer_max_mb"])

@@ -63,8 +63,11 @@ class SamplingPlan:
         delay = self.interval
         if self.adaptive:
             self.unchanged = 0 if changed or trigger == "click" else self.unchanged + 1
+            # At the fastest setting keep observing through a 30 s demo, even
+            # if the user is waiting for a delayed, single-frame notification.
+            idle_after = 150 if self.interval == 0.2 else 3
             if trigger == "click":
                 delay = 0.2
-            elif self.unchanged >= 3:
-                delay = max(self.interval, min(3.0, self.interval * (2 if self.unchanged < 6 else 4)))
+            elif self.unchanged >= idle_after:
+                delay = max(self.interval, min(3.0, self.interval * (2 if self.unchanged < idle_after+3 else 4)))
         self.due = started + delay

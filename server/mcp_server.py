@@ -21,6 +21,7 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 import event_memory  # noqa: E402
+import demo_recap
 import frame_buffer  # noqa: E402
 import review_screen
 import win_capture  # noqa: E402
@@ -31,6 +32,7 @@ from share_state import (  # noqa: E402
     current_ui_hwnd,
     focus_existing_ui,
     read_state,
+    recommended_event_limit,
     record_capture,
     record_timeline,
     request_open_viewer,
@@ -43,6 +45,7 @@ SUPPORTED_PROTOCOL = "2025-03-26"
 _BUFFER = frame_buffer.RollingFrameBuffer(max_frames=300, max_age_sec=120.0)
 _MEMORY = event_memory.EventMemory(max_events=600, max_age_sec=120.0)
 _STOP_EVENT = threading.Event()
+_OCR_RUNNING = threading.Event()
 _SAMPLE_LOCK = threading.RLock()
 
 
@@ -56,14 +59,15 @@ def _check_session(st: dict[str, Any]) -> None:
 
 def _apply_buffer_config(st: dict[str, Any]) -> None:
     """Sync live rolling buffer limits from persisted settings."""
+    buf_sec = float(st.get("buffer_seconds") or 120)
     _BUFFER.configure(
         max_bytes=int(st["buffer_max_mb"]) * 1024 * 1024,
         max_frames=int(st.get("buffer_max_frames") or 300),
-        max_age_sec=float(st.get("buffer_seconds") or 120),
+        max_age_sec=buf_sec,
         jpeg_quality=int(st.get("jpeg_quality") or 78),
         change_threshold=float(st.get("change_threshold") or 1.6),
     )
-    _MEMORY.configure(max_age_sec=float(st.get("buffer_seconds") or 120))
+    _MEMORY.configure(max_age_sec=buf_sec, max_events=recommended_event_limit(buf_sec))
 
 
 def _sync_stats(st: dict[str, Any], stats: dict[str, Any]) -> None:
@@ -80,8 +84,12 @@ def _sample(st: dict[str, Any], **options: Any) -> dict[str, Any]:
     with _SAMPLE_LOCK:
         _check_session(st)
         _apply_buffer_config(st)
-        _BUFFER.sample_once(st, **options)
+        stored = _BUFFER.sample_once(st, **options)
         _check_session(st)
+        if stored and st.get("event_memory", True):
+            frame = _BUFFER.latest_frame(state=st)
+            if frame is not None:
+                _MEMORY.queue.offer(st, frame)
         return _BUFFER.stats(state=st)
 
 
@@ -113,7 +121,7 @@ def _background_capture_loop() -> None:
                     _stop_unavailable(st, RuntimeError("分享控制列已關閉，請重新開始分享。"))
                     next_read = 0.0
                     continue
-                key = (st["session_id"], st["interval_ms"], st["adaptive_sampling"])
+                key = (st["session_id"], st["interval_ms"], st["adaptive_sampling"], st["event_memory"])
                 if plan is None or key != config:
                     _BUFFER.discard_other_session(st)
                     _MEMORY.discard_other_session(st)
@@ -145,42 +153,44 @@ def _background_capture_loop() -> None:
             _STOP_EVENT.wait(1.0)
 
 
+def _can_index(sid: str) -> bool:
+    current = read_state()
+    return (current["active"] and current["session_id"] == sid and
+            current["event_memory"] and bool(current_ui_hwnd()))
+
+
+def _historical_frame(st, seq):
+    frame = _BUFFER.get_by_seq(seq, state=st)
+    if frame is None and st["event_memory"] and _can_index(st["session_id"]):
+        _, evidence = _MEMORY.snapshot(st, 0, time.time())
+        frame = evidence.get(seq)
+    return frame
+
+
 def _event_memory_loop() -> None:
-    """Periodically index already-masked buffered frames into RAM-only text event memory."""
-    last_run = 0.0
-    while not _STOP_EVENT.is_set():
-        try:
-            st = read_state()
-            if not st["active"] or not st.get("event_memory", True) or not current_ui_hwnd():
-                _MEMORY.clear()
-                _STOP_EVENT.wait(0.4)
+    """Drain captured jobs in sequence, independently of the desktop sampling cadence."""
+    _OCR_RUNNING.set()
+    try:
+        while not _STOP_EVENT.is_set():
+            job = _MEMORY.queue.take()
+            if job is None:
                 continue
-            _MEMORY.configure(max_age_sec=float(st.get("buffer_seconds") or 120))
-            _MEMORY.discard_other_session(st)
-            latest = _BUFFER.latest_frame(state=st)
-            now = time.monotonic()
-            ocr_interval = max(1.0, min(15.0, int(st.get("ocr_interval_ms") or 2000) / 1000.0))
-            if latest is not None and latest.seq > _MEMORY.last_seq(st):
-                urgent = latest.trigger == "click" or latest.change_score >= 8.0
-                due = (
-                    _MEMORY.last_seq(st) == 0
-                    or (now - last_run) >= ocr_interval
-                    or (urgent and (now - last_run) >= 0.6)
-                )
-                if due:
-                    sid = st["session_id"]
-                    recorded = _MEMORY.index_frame(
-                        st,
-                        latest,
-                        session_valid=lambda: read_state()["session_id"] == sid and bool(current_ui_hwnd()),
-                    )
-                    last_run = time.monotonic()
-                    if recorded:
-                        _sync_stats(st, _BUFFER.stats(state=st))
-            _STOP_EVENT.wait(0.25)
-        except Exception:
-            logging.exception("Background event memory failed")
-            _STOP_EVENT.wait(1.0)
+            sid, frame = job
+            try:
+                st = read_state()
+                if (not st["active"] or st["session_id"] != sid or not st["event_memory"]
+                        or not current_ui_hwnd() or time.time()-frame.timestamp > st["buffer_seconds"]):
+                    continue
+                recorded = _MEMORY.index_frame(st, frame, session_valid=lambda: _can_index(sid))
+                if recorded:
+                    _sync_stats(st, _BUFFER.stats(state=st))
+            except Exception:
+                logging.exception("Background event memory failed")
+            finally:
+                _MEMORY.queue.complete(sid, frame.seq)
+                del frame, job
+    finally:
+        _OCR_RUNNING.clear()
 
 
 def _pythonw_executable() -> str:
@@ -212,6 +222,7 @@ def _launch_share_bar() -> str:
 
 
 TOOLS: list[dict[str, Any]] = [
+    demo_recap.TOOL,
     review_screen.TOOL,
     {
         "name": "open_share_bar",
@@ -555,6 +566,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                             "last_capture_at": st.get("last_capture_at", 0.0),
                             **bstats,
                             **mstats,
+                            "ocr_queue": _MEMORY.queue.stats(st["session_id"]),
                         },
                         ensure_ascii=False,
                     ),
@@ -672,7 +684,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             ]
         }
 
-    if name in {"get_shared_screen", "get_cursor_region", "get_screen_timeline", "review_screen"}:
+    if name in {"get_shared_screen", "get_cursor_region", "get_screen_timeline", "review_screen", "get_demo_recap"}:
         st = read_state()
         if not st.get("active"):
             return {
@@ -692,6 +704,9 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             _check_session(st)
             result = _image_tool(name, args, st)
             _check_session(st)
+            if (name in {"get_demo_recap", "get_screen_timeline"} and st["event_memory"]
+                    and not _can_index(st["session_id"])):
+                raise RuntimeError("事件記憶設定或分享來源已變更，請重新查詢。")
             return result
         except win_capture.TargetUnavailable as exc:
             _stop_unavailable(st, exc)
@@ -740,15 +755,15 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if latest is not None and latest.seq > _MEMORY.last_seq(st):
             mstats = _MEMORY.stats(state=st)
             last_ocr_ts = _MEMORY.last_indexed_timestamp(st)
-            # Avoid blocking on synchronous OCR if background indexing is already fresh (<0.8s behind).
             if mstats["event_count"] == 0 or (latest.timestamp - last_ocr_ts) >= 0.8:
                 sid = st["session_id"]
-                _MEMORY.index_frame(
-                    st,
-                    latest,
-                    session_valid=lambda: read_state()["session_id"] == sid and bool(current_ui_hwnd()),
-                )
-                _sync_stats(st, _BUFFER.stats(state=st))
+                if _OCR_RUNNING.is_set():
+                    # Never let a search skip older queued clicks by indexing the newest frame first.
+                    _MEMORY.queue.offer(st, latest, request=True)
+                    _MEMORY.queue.wait_for(sid, latest.seq, 0.18)
+                else:
+                    _MEMORY.index_frame(st, latest, session_valid=lambda: _can_index(sid))
+                    _sync_stats(st, _BUFFER.stats(state=st))
         _check_session(st)
         raw_queries = args.get("queries")
         if raw_queries is not None and (
@@ -764,6 +779,17 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             end_ago_sec=args.get("end_ago_sec"),
             limit=int(args.get("limit") or 20),
         )
+        if not _can_index(st["session_id"]):
+            raise RuntimeError("分享已切換或事件記憶已關閉。")
+        res["ocr_queue"] = _MEMORY.queue.stats(st["session_id"])
+        res["last_ocr_age_sec"] = _MEMORY.stats(state=st)["last_ocr_age_sec"]
+        available = {f.seq for f in _BUFFER.frames_since(st, seconds=st["buffer_seconds"])}
+        available.update(_MEMORY.snapshot(st, 0, time.time())[1])
+        for row in res["events"]:
+            row["image_available"] = row["seq"] in available
+        for hits in res.get("matches_by_query", {}).values():
+            for row in hits:
+                row["image_available"] = row["seq"] in available
         return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]}
 
     if name == "stop_sharing":
@@ -777,6 +803,8 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _image_tool(name: str, args: dict[str, Any], st: dict[str, Any]) -> dict[str, Any]:
+    if name == "get_demo_recap":
+        return demo_recap.render(st, args, _BUFFER, _MEMORY)
     if name == "review_screen":
         if "review_id" in args:
             review = _BUFFER.review(st, args["review_id"])
@@ -903,7 +931,7 @@ def _image_tool(name: str, args: dict[str, Any], st: dict[str, Any]) -> dict[str
                     raise ValueError("frames 內每筆項目都必須包含正整數 seq。")
                 seq_num = int(spec["seq"])
                 box_val = spec.get("box")
-                found = _BUFFER.get_by_seq(seq_num, state=st)
+                found = _historical_frame(st, seq_num)
                 if not found:
                     missing_seqs.append(seq_num)
                     continue
@@ -963,7 +991,7 @@ def _image_tool(name: str, args: dict[str, Any], st: dict[str, Any]) -> dict[str
 
         frame_seq = args.get("frame_seq")
         if frame_seq is not None:
-            found = _BUFFER.get_by_seq(int(frame_seq), state=st)
+            found = _historical_frame(st, int(frame_seq))
             if not found:
                 return {
                     "isError": True,
@@ -1119,7 +1147,7 @@ def main() -> None:
                         {
                             "protocolVersion": client_ver,
                             "capabilities": {"tools": {}},
-                            "serverInfo": {"name": "screen-share", "version": "2.3.1"},
+                            "serverInfo": {"name": "screen-share", "version": "2.4.1"},
                         },
                     )
                 elif method == "ping":

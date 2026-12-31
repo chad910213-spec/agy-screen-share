@@ -28,6 +28,8 @@ from share_state import (
     current_ui_hwnd,
     focus_existing_ui,
     read_state,
+    recommend_settings_for_duration,
+    recommended_event_limit,
     set_sharing,
     stop_sharing,
     update_settings,
@@ -661,7 +663,7 @@ class ShareBarApp:
 
         tk.Label(
             body,
-            text="錄幀與緩衝設定（即時套用，免重開外掛）",
+            text="錄幀與緩衝設定（按「套用並儲存」後生效）",
             bg=BG,
             fg=TEXT,
             font=("Microsoft JhengHei UI", 10, "bold"),
@@ -670,6 +672,7 @@ class ShareBarApp:
         interval_var = tk.StringVar(value=f"{st['interval_ms'] / 1000:g}")
         adaptive_var = tk.BooleanVar(value=st["adaptive_sampling"])
         event_mem_var = tk.BooleanVar(value=bool(st.get("event_memory", True)))
+        auto_tune_var = tk.BooleanVar(value=True)
         ocr_iv_var = tk.StringVar(value=f"{int(st.get('ocr_interval_ms') or 2000) / 1000:g}")
         max_mb_var = tk.StringVar(value=str(st["buffer_max_mb"]))
         buf_sec_var = tk.StringVar(value=str(int(st.get("buffer_seconds") or 120)))
@@ -677,6 +680,7 @@ class ShareBarApp:
         quality_var = tk.StringVar(value=str(int(st.get("jpeg_quality") or 78)))
         threshold_var = tk.StringVar(value=str(float(st.get("change_threshold") or 1.6)))
         est_var = tk.StringVar(value="")
+        syncing_auto = {"active": False}
 
         def _make_entry(parent: tk.Widget, var: tk.StringVar, width: int = 8) -> tk.Entry:
             return tk.Entry(
@@ -693,57 +697,97 @@ class ShareBarApp:
                 justify="center",
             )
 
+        est_label = tk.Label(
+            body, textvariable=est_var, bg=BG, fg="#60a5fa", font=("Microsoft JhengHei UI", 8), anchor="w"
+        )
+
         def _update_estimate(*_args: Any) -> None:
             try:
                 sec = max(10.0, min(600.0, float(buf_sec_var.get())))
                 frames = max(20, min(1000, int(max_frames_var.get())))
                 q = max(50, min(95, int(quality_var.get())))
-                est_kb = 65 + (q - 50) * 2.1  # rough 1280x720 JPEG size estimate
-                est_mb = (frames * est_kb) / 1024.0
-                iv = max(0.2, min(5.0, float(interval_var.get())))
-                needed = int(min(1000, round(sec / iv)))
-                warn = f"（建議至少 {needed} 幀以覆蓋 {int(sec)} 秒）" if frames < needed else ""
                 cap = max(16, min(512, int(max_mb_var.get())))
-                est_var.set(f"預估 JPEG 緩衝約 {min(cap, est_mb):.1f} MiB（上限 {cap} MiB）{warn}")
+                iv = max(0.2, min(5.0, float(interval_var.get())))
+                est_kb = 120 + (q - 50) * 3.8  # calibrated to ~1080p frames (~0.23 MiB at q=78)
+                if cap < 256:
+                    est_kb *= 0.55  # 1280px cap when <256 MiB
+                est_mb = (frames * est_kb) / 1024.0
+                max_cov_frames = int(min(frames, (cap * 1024.0) / max(1.0, est_kb)))
+                cov_sec = int(round(max_cov_frames * iv))
+                ev_limit = recommended_event_limit(sec)
+                rec = recommend_settings_for_duration(sec)
+                if cov_sec < int(sec * 0.9):
+                    est_label.configure(fg="#fbbf24")
+                    est_var.set(
+                        f"⚠ 預估只留約 {cov_sec} 秒影像（目標 {int(sec)} 秒），"
+                        f"建議間隔 {rec['interval_ms'] / 1000:g}s／{rec['buffer_max_frames']} 幀／{rec['buffer_max_mb']} MiB"
+                    )
+                else:
+                    est_label.configure(fg="#60a5fa")
+                    est_var.set(
+                        f"預估涵蓋約 {min(int(sec), cov_sec)} 秒影像｜文字事件上限 {ev_limit} 筆｜"
+                        f"預估 JPEG 約 {min(cap, est_mb):.0f} / {cap} MiB"
+                    )
             except Exception:
+                est_label.configure(fg="#f87171")
                 est_var.set("請輸入有效數字")
 
-        def _auto_calc_frames() -> None:
+        def _auto_tune_from_duration(*_args: Any, force: bool = False) -> None:
+            if syncing_auto["active"] or (not force and not auto_tune_var.get()):
+                return
             try:
-                iv = max(0.2, min(5.0, float(interval_var.get())))
-                sec = max(10.0, min(600.0, float(buf_sec_var.get())))
-                suggested = max(20, min(1000, int(round(sec / iv))))
-                max_frames_var.set(str(suggested))
-                _update_estimate()
+                raw_sec = float(buf_sec_var.get())
+                if not math.isfinite(raw_sec) or raw_sec < 10:
+                    return
             except Exception:
-                pass
+                return
+            rec = recommend_settings_for_duration(raw_sec)
+            syncing_auto["active"] = True
+            try:
+                interval_var.set(f"{rec['interval_ms'] / 1000:g}")
+                max_frames_var.set(str(rec["buffer_max_frames"]))
+                max_mb_var.set(str(rec["buffer_max_mb"]))
+                ocr_iv_var.set(f"{rec['ocr_interval_ms'] / 1000:g}")
+                quality_var.set(str(rec["jpeg_quality"]))
+                threshold_var.set(str(rec["change_threshold"]))
+            finally:
+                syncing_auto["active"] = False
+            _update_estimate()
 
-        # Row 1: Sampling interval
-        tk.Label(body, text="取樣間隔（秒）：", bg=BG, fg=TEXT, font=("Microsoft JhengHei UI", 9)).grid(
+        def _set_duration_preset(val: str) -> None:
+            buf_sec_var.set(val)
+            if auto_tune_var.get():
+                _auto_tune_from_duration(force=True)
+
+        # Row 1: Buffer retention seconds (Primary knob!)
+        tk.Label(body, text="緩衝時長（秒）★：", bg=BG, fg=TEXT, font=("Microsoft JhengHei UI", 9, "bold")).grid(
             row=1, column=0, sticky="w", pady=6
         )
-        _make_entry(body, interval_var).grid(row=1, column=1, sticky="w", padx=(6, 8), pady=6)
-        iv_btns = tk.Frame(body, bg=BG)
-        iv_btns.grid(row=1, column=2, sticky="w", pady=6)
-        for lbl, val in [("0.2s", "0.2"), ("0.3s", "0.3"), ("0.5s", "0.5"), ("0.8s", "0.8"), ("1.0s", "1.0"), ("2.0s", "2.0")]:
-            self._make_btn(iv_btns, lbl, lambda v=val: interval_var.set(v), padx=6, pady=2).pack(side="left", padx=2)
+        buf_entry = _make_entry(body, buf_sec_var)
+        buf_entry.grid(row=1, column=1, sticky="w", padx=(6, 8), pady=6)
+        buf_entry.bind("<FocusOut>", lambda _e: _auto_tune_from_duration())
+        buf_entry.bind("<Return>", lambda _e: _auto_tune_from_duration())
+        sec_btns = tk.Frame(body, bg=BG)
+        sec_btns.grid(row=1, column=2, sticky="w", pady=6)
+        for lbl, val in [("30s", "30"), ("60s", "60"), ("120s", "120"), ("300s", "300"), ("600s", "600")]:
+            self._make_btn(sec_btns, lbl, lambda v=val: _set_duration_preset(v), padx=6, pady=2).pack(side="left", padx=2)
 
-        # Row 2: Buffer retention seconds
-        tk.Label(body, text="緩衝時長（秒）：", bg=BG, fg=TEXT, font=("Microsoft JhengHei UI", 9)).grid(
+        # Row 2: Sampling interval (auto-tuned from duration, still manually editable)
+        tk.Label(body, text="取樣間隔（秒）：", bg=BG, fg=TEXT, font=("Microsoft JhengHei UI", 9)).grid(
             row=2, column=0, sticky="w", pady=6
         )
-        _make_entry(body, buf_sec_var).grid(row=2, column=1, sticky="w", padx=(6, 8), pady=6)
-        sec_btns = tk.Frame(body, bg=BG)
-        sec_btns.grid(row=2, column=2, sticky="w", pady=6)
-        for lbl, val in [("30s", "30"), ("60s", "60"), ("120s", "120"), ("300s", "300"), ("600s", "600")]:
-            self._make_btn(sec_btns, lbl, lambda v=val: buf_sec_var.set(v), padx=6, pady=2).pack(side="left", padx=2)
+        _make_entry(body, interval_var).grid(row=2, column=1, sticky="w", padx=(6, 8), pady=6)
+        iv_btns = tk.Frame(body, bg=BG)
+        iv_btns.grid(row=2, column=2, sticky="w", pady=6)
+        for lbl, val in [("0.2s", "0.2"), ("0.3s", "0.3"), ("0.5s", "0.5"), ("0.8s", "0.8"), ("1.0s", "1.0"), ("2.0s", "2.0")]:
+            self._make_btn(iv_btns, lbl, lambda v=val: interval_var.set(v), padx=6, pady=2).pack(side="left", padx=2)
 
         # Row 3: Max frames
         tk.Label(body, text="最大影格數：", bg=BG, fg=TEXT, font=("Microsoft JhengHei UI", 9)).grid(
             row=3, column=0, sticky="w", pady=6
         )
         _make_entry(body, max_frames_var).grid(row=3, column=1, sticky="w", padx=(6, 8), pady=6)
-        self._make_btn(body, "依時長與間隔自動計算", _auto_calc_frames, padx=8, pady=2).grid(
+        self._make_btn(body, "依緩衝時長自動配平", lambda: _auto_tune_from_duration(force=True), padx=8, pady=2).grid(
             row=3, column=2, sticky="w", pady=6
         )
 
@@ -772,26 +816,30 @@ class ShareBarApp:
         tk.Label(body, text="16–512，超出上限時移除最舊影格", bg=BG, fg=MUTED, font=("Microsoft JhengHei UI", 8)).grid(
             row=6, column=2, sticky="w", pady=6
         )
+        # Keep adaptive_sampling as the first Checkbutton for deterministic UI tests.
         tk.Checkbutton(
             body, text="動態取樣（閒置時放慢，偵測到分享範圍內的滑鼠點擊時加快）",
             variable=adaptive_var, bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT,
             selectcolor=SURFACE, font=("Microsoft JhengHei UI", 9),
-        ).grid(row=7, column=0, columnspan=3, sticky="w", pady=6)
+        ).grid(row=7, column=0, columnspan=3, sticky="w", pady=4)
         tk.Checkbutton(
             body, text="背景事件記憶（本機離線 WinRT OCR，支援 0 圖 Token 搜尋過去畫面文字）",
             variable=event_mem_var, bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT,
             selectcolor=SURFACE, font=("Microsoft JhengHei UI", 9),
         ).grid(row=8, column=0, columnspan=3, sticky="w", pady=4)
+        tk.Checkbutton(
+            body, text="修改緩衝時長時自動配平其他參數（配平後仍可隨時手動微調）",
+            variable=auto_tune_var, bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT,
+            selectcolor=SURFACE, font=("Microsoft JhengHei UI", 9),
+        ).grid(row=9, column=0, columnspan=3, sticky="w", pady=4)
         tk.Label(body, text="事件記憶間隔（秒）：", bg=BG, fg=TEXT, font=("Microsoft JhengHei UI", 9)).grid(
-            row=9, column=0, sticky="w", pady=4
+            row=10, column=0, sticky="w", pady=4
         )
-        _make_entry(body, ocr_iv_var).grid(row=9, column=1, sticky="w", padx=(6, 8), pady=4)
-        tk.Label(body, text="1–15 秒，點擊或大幅變動時會優先記錄", bg=BG, fg=MUTED, font=("Microsoft JhengHei UI", 8)).grid(
-            row=9, column=2, sticky="w", pady=4
+        _make_entry(body, ocr_iv_var).grid(row=10, column=1, sticky="w", padx=(6, 8), pady=4)
+        tk.Label(body, text="1–15 秒，點擊與短暫變化優先記錄", bg=BG, fg=MUTED, font=("Microsoft JhengHei UI", 8)).grid(
+            row=10, column=2, sticky="w", pady=4
         )
-        tk.Label(
-            body, textvariable=est_var, bg=BG, fg="#60a5fa", font=("Microsoft JhengHei UI", 8), anchor="w"
-        ).grid(row=10, column=0, columnspan=3, sticky="w", pady=(8, 4))
+        est_label.grid(row=11, column=0, columnspan=3, sticky="w", pady=(8, 4))
 
         for var in (interval_var, buf_sec_var, max_frames_var, quality_var, max_mb_var):
             var.trace_add("write", _update_estimate)
@@ -799,18 +847,18 @@ class ShareBarApp:
 
         # Footer buttons
         foot = tk.Frame(body, bg=BG)
-        foot.grid(row=11, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        foot.grid(row=12, column=0, columnspan=3, sticky="ew", pady=(10, 0))
 
-        def _restore_defaults() -> None:
-            interval_var.set("0.8")
-            buf_sec_var.set("120")
+        def _load_preset(*, demo: bool = False) -> None:
+            interval_var.set("0.2" if demo else "0.8")
+            buf_sec_var.set("60" if demo else "120")
             max_frames_var.set("300")
-            quality_var.set("78")
+            quality_var.set("82" if demo else "78")
             threshold_var.set("1.6")
-            max_mb_var.set("128")
+            max_mb_var.set("256" if demo else "128")
             adaptive_var.set(True)
             event_mem_var.set(True)
-            ocr_iv_var.set("2")
+            ocr_iv_var.set("1" if demo else "2")
 
         def _save_and_apply() -> None:
             try:
@@ -841,7 +889,10 @@ class ShareBarApp:
             self._sync_from_state(force=True)
             win.destroy()
 
-        self._make_btn(foot, "恢復預設", _restore_defaults, padx=10, pady=4).pack(side="left")
+        self._make_btn(foot, "恢復預設", _load_preset, padx=10, pady=4).pack(side="left")
+        self._make_btn(foot, "即時演示", lambda: _load_preset(demo=True), padx=10, pady=4).pack(
+            side="left", padx=(6, 0)
+        )
         self._make_btn(foot, "取消", win.destroy, padx=10, pady=4).pack(side="right")
         self._make_btn(foot, "套用並儲存", _save_and_apply, bg=BLUE, padx=14, pady=4).pack(side="right", padx=(0, 6))
 

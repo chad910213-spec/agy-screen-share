@@ -10,7 +10,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from win_capture import TargetUnavailable, capture_target, encode_jpeg
 
@@ -26,21 +26,81 @@ class BufferedFrame:
     source: str
     change_score: float
     trigger: str = "interval"
+    focus_box: list[int] | None = None
+    changed_pct: float = 0.0
+    transient: bool = False
+    click_box: list[int] | None = None
 
 
-def _fingerprint(img: Image.Image) -> bytes:
-    """Compute a fast 32x18 grayscale fingerprint for frame-diff detection."""
-    return img.convert("L").resize((32, 18), Image.Resampling.BILINEAR).tobytes()
+_GRID = (160, 90)
+_VISIBLE = [0] * 14 + [255] * (256 - 14)
+_FLASH_SECONDS = 1.5
 
 
-def _change_score(a: bytes | None, b: bytes) -> float:
-    """Notice localized popups that a full-screen mean would dilute."""
-    if a is None or len(a) != len(b):
-        return 255.0
-    deltas = [abs(x - y) for x, y in zip(a, b)]
-    # At default sensitivity, a 32-level shift in one *downsampled* cell
-    # suffices. Individual bright pixels are averaged out by the fingerprint.
-    return max(sum(deltas) / len(b), max(deltas) / 20.0)
+def _fingerprint(img: Image.Image) -> Image.Image:
+    """Reduce in native code before interpolation, retaining color-only changes."""
+    small = img.resize(_GRID, Image.Resampling.BILINEAR, reducing_gap=1.0)
+    return small if small.mode == "RGB" else small.convert("RGB")
+
+
+def _delta(a: Image.Image, b: Image.Image) -> Image.Image:
+    r, g, blue = ImageChops.difference(a, b).split()
+    return ImageChops.lighter(ImageChops.lighter(r, g), blue)
+
+
+def _ignore_pointer(delta: Image.Image, cursor: dict[str, Any], size: tuple[int, int]) -> None:
+    """Suppress just the rendered ring/arrow when the pointer moved."""
+    if cursor.get("in_frame"):
+        sx, sy = delta.width / size[0], delta.height / size[1]
+        x, y = cursor["x"], cursor["y"]
+        delta.paste(0, (
+            math.floor((x - 19) * sx), math.floor((y - 19) * sy),
+            math.ceil((x + 19) * sx), math.ceil((y + 29) * sy),
+        ))
+
+
+def _focus_box(mask: Image.Image) -> list[int]:
+    """Choose the most changed connected region, ignoring distant noise."""
+    # The 40 by 30 map groups nearby letters and gives the cells a weight
+    # proportional to their changed area. Coordinates are normalized below.
+    coarse = mask.reduce((4, 3))
+    w, h = coarse.size
+    cells = bytearray(coarse.tobytes())
+    best = 0
+    bounds = (0, 0, w, h)
+    for start, weight in enumerate(cells):
+        if not weight:
+            continue
+        left = right = start % w
+        top = bottom = start // w
+        pending = [start]
+        cells[start] = 0
+        while pending:
+            i = pending.pop()
+            x, y = i % w, i // w
+            left, right = min(left, x), max(right, x)
+            top, bottom = min(top, y), max(bottom, y)
+            for row in range(max(y - 1, 0), min(y + 2, h)):
+                for j in range(row * w + max(x - 1, 0), row * w + min(x + 2, w)):
+                    if cells[j]:
+                        weight += cells[j]
+                        cells[j] = 0
+                        pending.append(j)
+        if weight > best:
+            best, bounds = weight, (left, top, right + 1, bottom + 1)
+
+    def span(a: int, b: int, n: int, pad: int) -> tuple[int, int]:
+        width = min(1000, math.ceil((b - a) * 1000 / n) + 2 * pad)
+        start = max(0, min(1000 - width, a * 1000 // n - pad))
+        return start, start + width
+
+    x0, x1 = span(bounds[0], bounds[2], w, 110)
+    y0, y1 = span(bounds[1], bounds[3], h, 75)
+    return [x0, y0, x1, y1]
+
+
+def _energy(delta: Image.Image, mask: Image.Image | None = None) -> int:
+    return sum(i * count for i, count in enumerate(delta.histogram(mask=mask)))
 
 
 def _select_frames(frames: list[BufferedFrame], limit: int) -> list[BufferedFrame]:
@@ -63,6 +123,8 @@ def _select_frames(frames: list[BufferedFrame], limit: int) -> list[BufferedFram
         gap = min(abs(frame.timestamp - frames[j].timestamp) for j in picked)
         # Reserve one click, then let other clicks compete with visible results.
         score = frame.change_score + pulse + math.log1p(gap) + (2 if click else 0)
+        if frame.transient:
+            score += 12
         return click and not has_click, score, i
 
     while len(picked) < limit:
@@ -113,7 +175,8 @@ class RollingFrameBuffer:
         self._jpeg_quality = max(50, min(95, int(jpeg_quality)))
         self._change_threshold = max(0.2, min(15.0, float(change_threshold)))
         self._seq = 0
-        self._last_fp: bytes | None = None
+        self._last_fp: Image.Image | None = None
+        self._flash_candidate: tuple[BufferedFrame, Image.Image, Image.Image, int] | None = None
         self._last_cursor: dict[str, Any] | None = None
         self._last_stored_at: float = 0.0
         self._target_key: tuple[Any, ...] | None = None
@@ -152,6 +215,7 @@ class RollingFrameBuffer:
         self._frames.clear()
         self._buffer_bytes = 0
         self._last_fp = None
+        self._flash_candidate = None
         self._last_cursor = None
         self._last_stored_at = 0.0
         self._target_key = None
@@ -178,6 +242,10 @@ class RollingFrameBuffer:
             or self._buffer_bytes > self._max_bytes
         ):
             self._buffer_bytes -= len(self._frames.popleft().jpeg_bytes)
+        if self._flash_candidate:
+            frame = self._flash_candidate[0]
+            if not self._frames or frame.seq < self._frames[0].seq or now - frame.timestamp > _FLASH_SECONDS:
+                self._flash_candidate = None
 
     def sample_once(
         self,
@@ -217,26 +285,63 @@ class RollingFrameBuffer:
             if self._target_key != key or now < self._last_stored_at:
                 return False
             self._last_error = ""
-            diff = _change_score(self._last_fp, fp)
+            previous = self._last_fp
+            last_cursor = self._last_cursor
+            candidate = self._flash_candidate
             dist = _cursor_dist(self._last_cursor, cur)
             elapsed = now - self._last_stored_at
+        # Compute the delta on an already masked image, outside the readers' lock.
+        diff = 255.0
+        delta = None
+        if previous is not None:
+            delta = _delta(previous, fp)
+            if dist and last_cursor:
+                _ignore_pointer(delta, last_cursor, img.size)
+                _ignore_pointer(delta, cur, img.size)
+            diff = max(_energy(delta) / (delta.width * delta.height), delta.getextrema()[1] / 16)
+
+        with self._lock:
+            if self._target_key != key or self._last_fp is not previous:
+                return False
             self._last_sample_changed = trigger == "click" or diff >= self._change_threshold or dist >= 22.0
             should_store = (
                 force
                 or not self._frames
+                or self._frames[-1].trigger == "click"
                 or self._last_sample_changed
                 or elapsed >= 3.0
             )
             quality = self._jpeg_quality
+            edge = 1920 if self._max_bytes >= 256 * 1024**2 else 1280
             if not should_store:
                 self._prune_locked(now)
                 return False
 
+        click_box = None
+        if trigger == "click" and cur.get("in_frame"):
+            # Cursor coordinates belong to the source, before JPEG downscaling.
+            x = max(0, min(1000, round(1000 * cur["x"] / img.width)))
+            y = max(0, min(1000, round(1000 * cur["y"] / img.height)))
+            click_box = [max(0, x-160), max(0, y-140), min(1000, x+160), min(1000, y+140)]
+        focus_box = None
+        changed_pct = 0.0
+        mask = delta.point(_VISIBLE) if delta is not None else None
+        if mask is not None:
+            changed_pct = round(100 * mask.histogram()[255] / (mask.width * mask.height), 3)
+            if changed_pct:
+                focus_box = _focus_box(mask) if changed_pct < 30 else [0, 0, 1000, 1000]
+
+        # A -> B -> A: compare against the original pixels only where B changed,
+        # so unrelated animation elsewhere need not stop a popup being detected.
+        reverted = False
+        if candidate and now - candidate[0].timestamp <= _FLASH_SECONDS:
+            _, baseline, region, amount = candidate
+            reverted = _energy(_delta(baseline, fp), region) <= amount * 0.25
+
         # Encode outside the lock so readers never block. Skip 2-pass Huffman optimize on the hot path.
-        edge = 1920 if self._max_bytes >= 256 * 1024**2 else 1280
         jpeg_bytes, out_w, out_h = encode_jpeg(img, max_edge=edge, quality=quality, optimize=False)
         with self._lock:
-            if self._target_key != key or now < self._last_stored_at:
+            if self._target_key != key or self._last_fp is not previous or now < self._last_stored_at:
                 return False
             if len(jpeg_bytes) > self._max_bytes:
                 self._last_error = "單張影格超出緩衝區容量。"
@@ -253,8 +358,16 @@ class RollingFrameBuffer:
                     source=str(meta.get("label") or ""),
                     change_score=round(diff, 2),
                     trigger=trigger,
+                    focus_box=focus_box,
+                    changed_pct=changed_pct,
+                    click_box=click_box,
                 )
             )
+            if reverted and candidate and self._flash_candidate is candidate:
+                candidate[0].transient = True
+                self._flash_candidate = None
+            elif changed_pct and previous is not None and mask is not None and delta is not None:
+                self._flash_candidate = (self._frames[-1], previous, mask, _energy(delta, mask))
             self._buffer_bytes += len(jpeg_bytes)
             self._last_fp = fp
             self._last_cursor = cur
@@ -295,6 +408,18 @@ class RollingFrameBuffer:
             self._prune_locked(now)
             candidates = [f for f in self._frames if f.timestamp >= cutoff]
         return _select_frames(candidates, max_frames)
+
+    def frames_since(
+        self, state: dict[str, Any], seconds: float = 30.0, now: float | None = None,
+    ) -> list[BufferedFrame]:
+        """Return all retained frames from this session within [now - seconds, now]."""
+        end = time.time() if now is None else now
+        start = end - max(0.0, min(600.0, float(seconds)))
+        with self._lock:
+            if not self._matches_locked(state):
+                return []
+            self._prune_locked(time.time())
+            return [f for f in self._frames if start <= f.timestamp <= end]
 
     def page(self, state, before):
         with self._lock:
@@ -351,7 +476,10 @@ class RollingFrameBuffer:
             return self._frames[-1] if self._frames else None
 
 
-def compose_storyboard(frames: list[BufferedFrame], now: float | None = None) -> tuple[bytes, int, int, list[dict[str, Any]]]:
+def compose_storyboard(
+    frames: list[BufferedFrame], now: float | None = None, *,
+    crops: dict[int, list[int]] | None = None, labels: dict[int, str] | None = None,
+) -> tuple[bytes, int, int, list[dict[str, Any]]]:
     """Compose up to 9 buffered frames into a crisp labeled storyboard JPEG."""
     if not frames:
         raise RuntimeError("緩衝區目前沒有可用的影格。")
@@ -392,7 +520,10 @@ def compose_storyboard(frames: list[BufferedFrame], now: float | None = None) ->
         ts_str = time.strftime("%H:%M:%S", time.localtime(frame.timestamp))
         age_str = "最新" if idx == count - 1 and age < 1.5 else f"-{age:.1f}s"
         label = f"#{frame.seq}  {age_str} ({ts_str})"
-        if frame.trigger == "click":
+        box = (crops or {}).get(frame.seq)
+        if labels and frame.seq in labels:
+            label += "  " + labels[frame.seq] + (" · 局部" if box else "")
+        elif frame.trigger == "click":
             label += "  點擊"
 
         # Header strip
@@ -402,6 +533,9 @@ def compose_storyboard(frames: list[BufferedFrame], now: float | None = None) ->
 
         # Thumbnail fitted inside cell preserving aspect ratio
         img = Image.open(io.BytesIO(frame.jpeg_bytes)).convert("RGB")
+        if box:
+            img = img.crop((box[0]*img.width//1000, box[1]*img.height//1000,
+                            math.ceil(box[2]*img.width/1000), math.ceil(box[3]*img.height/1000)))
         img.thumbnail((cell_w, cell_h), Image.Resampling.LANCZOS)
         ox = x0 + (cell_w - img.width) // 2
         oy = y0 + header_h + (cell_h - img.height) // 2
@@ -413,9 +547,13 @@ def compose_storyboard(frames: list[BufferedFrame], now: float | None = None) ->
             {
                 "seq": frame.seq,
                 "age_sec": round(age, 1),
+                **({"crop_box": box} if box else {}),
                 "time": ts_str,
                 "cursor": frame.cursor,
                 "change_score": frame.change_score,
+                "changed_pct": frame.changed_pct,
+                "focus_box": frame.focus_box,
+                "transient": frame.transient,
                 "trigger": frame.trigger,
             }
         )

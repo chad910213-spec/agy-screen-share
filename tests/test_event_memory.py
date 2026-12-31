@@ -258,6 +258,12 @@ class EventMemoryTests(unittest.TestCase):
         self.assertEqual([e["seq"] for e in or_res["events"]], [1, 3])
         self.assertIn("matches_by_query", or_res)
 
+        # Batch via pipe '|' OR operator INSIDE queries array elements
+        nested_or = mem.search(st, queries=["Ammo stowage|Leave the Vehicle", "Score 3304"], now=now)
+        self.assertEqual([e["seq"] for e in nested_or["events"]], [1, 2, 3])
+        self.assertEqual(nested_or["matches_by_query"]["Ammo stowage"][0]["seq"], 1)
+        self.assertEqual(nested_or["matches_by_query"]["Leave the Vehicle"][0]["seq"], 2)
+
     def test_mcp_nonblocking_fast_path_and_batch_frames_crop(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)

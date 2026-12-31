@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import json
+import math
 import msvcrt
 import os
 import threading
@@ -152,6 +153,43 @@ def write_state(updates: dict[str, Any]) -> dict[str, Any]:
         state = _read_locked()
         state.update(updates)
         return _save_locked(state)
+
+
+def recommended_event_limit(buffer_seconds: int | float) -> int:
+    """Scale OCR text event retention with target duration (text records are small in RAM)."""
+    sec = max(10, min(600, int(round(float(buffer_seconds)))))
+    return max(600, min(5000, sec * 4))
+
+
+def recommend_settings_for_duration(buffer_seconds: int | float) -> dict[str, Any]:
+    """Compute balanced capture/OCR settings so the requested buffer_seconds is actually covered."""
+    sec = max(10, min(600, int(round(float(buffer_seconds)))))
+    # Reserve ~12% headroom under the 1000-frame cap for clicks/bursts.
+    candidates = (200, 300, 500, 800, 1000, 1500, 2000)
+    interval_ms = candidates[-1]
+    for iv_ms in candidates:
+        if (sec / (iv_ms / 1000.0)) <= 880:
+            interval_ms = iv_ms
+            break
+    frames = max(60, min(1000, int(math.ceil((sec / (interval_ms / 1000.0)) * 1.15))))
+    # Round frames nicely to multiples of 50 (clamped to 1000).
+    frames = min(1000, int(math.ceil(frames / 50.0) * 50))
+    ocr_interval_ms = 1000 if sec <= 120 else (2000 if sec <= 420 else 2000)
+    # Empirical 1080p q=78-82 average is ~0.24-0.26 MiB/frame; round up to 64 MiB steps.
+    est_mb = frames * (0.28 if interval_ms == 200 and sec <= 60 else 0.26)
+    max_mb = max(128, min(512, int(math.ceil(est_mb / 64.0) * 64)))
+    if sec >= 120 and frames >= 300 and max_mb < 256:
+        max_mb = 256
+    return {
+        "buffer_seconds": sec,
+        "interval_ms": interval_ms,
+        "buffer_max_frames": frames,
+        "buffer_max_mb": max_mb,
+        "ocr_interval_ms": ocr_interval_ms,
+        "jpeg_quality": 82 if sec <= 60 else 78,
+        "change_threshold": 1.6,
+        "event_max_items": recommended_event_limit(sec),
+    }
 
 
 def clamp_settings(

@@ -35,6 +35,16 @@ class SamplingTests(unittest.TestCase):
         self.pos.return_value = (-80, 50)
         self.assertEqual(self.plan.poll(self.st, now + 0.5), "interval")
 
+    def test_fast_demo_does_not_slow_during_a_short_wait(self):
+        plan = sampling.SamplingPlan(dict(self.st, interval_ms=200))
+        for i in range(149):
+            plan.sampled(i * 0.2, False, "interval")
+            self.assertAlmostEqual(plan.due, (i+1) * 0.2)
+        plan.sampled(30, False, "interval")
+        self.assertAlmostEqual(plan.due, 30.4)
+        plan.sampled(30.4, True, "interval")
+        self.assertAlmostEqual(plan.due, 30.6)
+
     def test_click_and_follow_up(self):
         self.plan.poll(self.st, 0)
         self.plan.sampled(0, True, "interval")

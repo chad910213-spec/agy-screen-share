@@ -6,6 +6,7 @@ import base64
 import difflib
 import json
 import logging
+import queue
 import re
 import subprocess
 import threading
@@ -15,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from frame_buffer import BufferedFrame
+from ocr_queue import IndexQueue
 
 _CJK = r"\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef"
 _CJK_GAP_RE = re.compile(rf"(?<=[{_CJK}])\s+(?=[{_CJK}])")
@@ -63,6 +65,7 @@ while ($true) {
     $b64 = [Console]::In.ReadLine()
     if ($null -eq $b64 -or $b64 -eq '__EXIT__') { break }
     if (-not $b64) { continue }
+    $stream = $writer = $bitmap = $null
     try {
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $bytes = [Convert]::FromBase64String($b64)
@@ -72,14 +75,13 @@ while ($true) {
         $null = Await-WinRT ($writer.StoreAsync()) ([uint32])
         $null = $writer.DetachStream()
         $writer.Dispose()
+        $writer = $null
         $stream.Seek(0)
         $decoder = Await-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
         $bitmap = Await-WinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
         $w = [int]$bitmap.PixelWidth
         $h = [int]$bitmap.PixelHeight
         $res = Await-WinRT ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-        $bitmap.Dispose()
-        $stream.Dispose()
         $sw.Stop()
         $lines = @()
         foreach ($ln in $res.Lines) {
@@ -104,7 +106,14 @@ while ($true) {
         $out = @{ ms = [int]$sw.ElapsedMilliseconds; lang = $engine.RecognizerLanguage.LanguageTag; lines = $lines }
         [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress -Depth 4))
     } catch {
-        [Console]::Out.WriteLine((@{ error = $_.Exception.Message; lines = @() } | ConvertTo-Json -Compress))
+        [Console]::Out.WriteLine('{"error":"OCR failed","lines":[]}')
+    } finally {
+        if ($null -ne $bitmap) { $bitmap.Dispose() }
+        if ($null -ne $writer) { $writer.Dispose() }
+        if ($null -ne $stream) { $stream.Dispose() }
+        # Release the previous frame and text before blocking on the next request.
+        $b64 = $bytes = $res = $lines = $ln = $word = $out = $decoder = $null
+        $stream = $writer = $bitmap = $null
     }
     [Console]::Out.Flush()
 }
@@ -198,114 +207,130 @@ class EventRecord:
 
 
 class WinRTOcrWorker:
-    """Persistent hidden PowerShell worker calling Windows.Media.Ocr in RAM."""
+    """One serialized OCR stream. A timed-out worker never handles another frame."""
 
-    def __init__(self) -> None:
+    class _Pipe:
+        """Own all blocking pipe I/O on one daemon, including process startup."""
+
+        def __init__(self) -> None:
+            self.requests: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
+            self.replies: queue.SimpleQueue[str | None] = queue.SimpleQueue()
+            self.stopped = threading.Event()
+            self.proc: subprocess.Popen[str] | None = None
+            self.thread = threading.Thread(target=self._serve, name="winrt-ocr-io", daemon=True)
+            self.thread.start()
+
+        def _serve(self) -> None:
+            try:
+                encoded = base64.b64encode(_PS_OCR_WORKER.encode("utf-16le")).decode("ascii")
+                with subprocess.Popen(
+                    ["powershell", "-NoProfile", "-EncodedCommand", encoded],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, encoding="utf-8", creationflags=_CREATE_NO_WINDOW,
+                ) as proc:
+                    self.proc = proc
+                    try:
+                        # A slow Popen may finish after the caller gave up on startup.
+                        if self.stopped.is_set():
+                            return
+                        assert proc.stdout is not None and proc.stdin is not None
+                        self.replies.put(proc.stdout.readline())
+                        while not self.stopped.is_set():
+                            jpeg = self.requests.get()
+                            if jpeg is None or self.stopped.is_set():
+                                break
+                            proc.stdin.write(base64.b64encode(jpeg).decode("ascii") + "\n")
+                            del jpeg
+                            proc.stdin.flush()
+                            self.replies.put(proc.stdout.readline())
+                    finally:
+                        # Terminate before closing the file objects: closing stdin may flush.
+                        if proc.poll() is None:
+                            proc.kill()
+            except Exception as exc:
+                # Never include captured pixels, recognized text or the raw worker reply.
+                logging.debug("WinRT OCR transport failed (%s)", type(exc).__name__)
+                self.replies.put(None)
+
+        def receive(self, timeout: float) -> dict[str, Any]:
+            raw = self.replies.get(timeout=timeout)
+            if not raw:
+                raise EOFError
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError
+            return data
+
+        def close(self) -> None:
+            self.stopped.set()
+            self.requests.put(None)
+            proc = self.proc
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()  # Releases a pending write, flush or read on the daemon.
+                except OSError:
+                    pass
+            self.thread.join(timeout=0.25)
+
+    def __init__(self, *, startup_timeout: float = 5.0, request_timeout: float = 2.0) -> None:
         self._lock = threading.Lock()
-        self._proc: subprocess.Popen[str] | None = None
-        self._lang: str = ""
-        self._failed_until: float = 0.0
-        self._last_error: str = ""
+        self._pipe: WinRTOcrWorker._Pipe | None = None
+        self._startup_timeout = startup_timeout
+        self._request_timeout = request_timeout
+        self._lang = ""
+        self._failed_until = 0.0
+        self._backoff = 1.0
+        self._last_error = ""
 
     @property
     def lang(self) -> str:
         return self._lang
 
-    def _start_locked(self) -> bool:
-        if self._proc is not None and self._proc.poll() is None:
-            return True
-        if time.monotonic() < self._failed_until:
-            return False
-        self._close_locked()
-        try:
-            encoded = base64.b64encode(_PS_OCR_WORKER.encode("utf-16le")).decode("ascii")
-            self._proc = subprocess.Popen(
-                ["powershell", "-NoProfile", "-EncodedCommand", encoded],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                creationflags=_CREATE_NO_WINDOW,
-            )
-            assert self._proc.stdout is not None
-            ready_line = self._proc.stdout.readline().strip()
-            if not ready_line:
-                raise RuntimeError("Windows OCR 背景程序啟動失敗。")
-            data = json.loads(ready_line)
-            if not data.get("ready"):
-                self._last_error = str(data.get("error") or "Windows OCR 無法使用")
-                self._failed_until = time.monotonic() + 60.0
-                self._close_locked()
-                return False
-            self._lang = str(data.get("lang") or "")
-            self._last_error = ""
-            return True
-        except Exception as exc:
-            self._last_error = str(exc)
-            self._failed_until = time.monotonic() + 30.0
-            self._close_locked()
-            return False
-
     def _close_locked(self) -> None:
-        proc = self._proc
-        self._proc = None
-        if proc is None:
-            return
-        try:
-            if proc.poll() is None and proc.stdin is not None:
-                proc.stdin.write("__EXIT__\n")
-                proc.stdin.flush()
-                proc.wait(timeout=1.5)
-        except Exception:
-            try:
-                proc.kill()
-                proc.wait(timeout=1.0)
-            except Exception:
-                pass
-        finally:
-            for pipe in (proc.stdin, proc.stdout):
-                if pipe is not None:
-                    try:
-                        pipe.close()
-                    except Exception:
-                        pass
+        pipe, self._pipe = self._pipe, None
+        if pipe is not None:
+            pipe.close()
 
     def close(self) -> None:
         with self._lock:
             self._close_locked()
 
+    def _failure(self, message: str, delay: float | None = None) -> dict[str, Any]:
+        self._close_locked()
+        self._last_error = message
+        self._failed_until = time.monotonic() + (delay or self._backoff)
+        self._backoff = min(self._backoff * 2, 15.0)
+        return {"lines": [], "lang": self._lang, "ms": 0, "error": message}
+
     def recognize(self, jpeg_bytes: bytes) -> dict[str, Any]:
         with self._lock:
-            if not self._start_locked():
+            if time.monotonic() < self._failed_until:
                 return {"lines": [], "lang": self._lang, "ms": 0, "error": self._last_error}
-            assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+            phase = "啟動"
             try:
-                b64 = base64.b64encode(jpeg_bytes).decode("ascii")
-                self._proc.stdin.write(b64 + "\n")
-                self._proc.stdin.flush()
-                raw = self._proc.stdout.readline().strip()
-                if not raw:
-                    raise RuntimeError("OCR 背景程序意外結束。")
-                data = json.loads(raw)
-                if data.get("lang"):
-                    self._lang = str(data["lang"])
-                if data.get("error"):
-                    self._last_error = str(data["error"])
-                else:
-                    self._last_error = ""
-                return {
-                    "lines": data.get("lines") if isinstance(data.get("lines"), list) else [],
-                    "lang": self._lang,
-                    "ms": int(data.get("ms") or 0),
-                    "error": self._last_error,
-                }
+                if self._pipe is None:
+                    self._pipe = self._Pipe()
+                    ready = self._pipe.receive(self._startup_timeout)
+                    if ready.get("ready") is False:
+                        return self._failure("找不到可用的 Windows OCR 語言包。", delay=60.0)
+                    if ready.get("ready") is not True:
+                        raise ValueError
+                    self._lang = str(ready.get("lang") or "")
+                phase = "辨識"
+                self._pipe.requests.put(jpeg_bytes)
+                data = self._pipe.receive(self._request_timeout)
+                if data.get("error") or not isinstance(data.get("lines"), list):
+                    raise ValueError
+                elapsed = int(data.get("ms") or 0)
+            except queue.Empty:
+                return self._failure(f"Windows OCR {phase}逾時，將自動重試。")
             except Exception as exc:
-                logging.debug("WinRT OCR call failed: %s", exc)
-                self._last_error = str(exc)
-                self._close_locked()
-                self._failed_until = time.monotonic() + 5.0
-                return {"lines": [], "lang": self._lang, "ms": 0, "error": self._last_error}
+                logging.debug("WinRT OCR failure (%s)", type(exc).__name__)
+                return self._failure(f"Windows OCR {phase}失敗，將自動重試。")
+            self._lang = str(data.get("lang") or self._lang)
+            self._last_error = ""
+            self._backoff = 1.0
+            return {"lines": data["lines"], "lang": self._lang, "ms": elapsed, "error": ""}
 
 
 class EventMemory:
@@ -327,10 +352,16 @@ class EventMemory:
         self._max_events = max(50, int(max_events))
         self._max_age_sec = max(10.0, min(600.0, float(max_age_sec)))
         self._events: deque[EventRecord] = deque()
+        self.queue = IndexQueue()
+        self._evidence: deque[BufferedFrame] = deque()
+        self._evidence_bytes = 0
+        self._evidence_limit = 12 * 1024**2
+        self._generation = 0
         self._target_key: tuple[Any, ...] | None = None
         self._last_indexed_seq: int = 0
         self._last_indexed_ts: float = 0.0
         self._indexed_frames: int = 0
+        self._ocr_failures = 0
         self._prev_keys: set[str] = set()
         self._prev_lines: list[tuple[str, list[int], list[str]]] = []
         self._ocr_lang: str = ""
@@ -353,13 +384,20 @@ class EventMemory:
     def clear(self) -> None:
         with self._lock:
             self._reset_locked()
+            self.queue.reset()
 
     def _reset_locked(self) -> None:
+        self._generation += 1
         self._events.clear()
+        self._evidence.clear()
+        self._evidence_bytes = 0
         self._target_key = None
         self._last_indexed_seq = 0
         self._last_indexed_ts = 0.0
         self._indexed_frames = 0
+        self._ocr_failures = 0
+        self._ocr_lang = ""
+        self._last_ocr_ms = 0
         self._prev_keys.clear()
         self._prev_lines.clear()
         self._last_ocr_error = ""
@@ -374,17 +412,35 @@ class EventMemory:
         )
 
     def _matches_locked(self, state: dict[str, Any] | None) -> bool:
-        return state is None or (bool(state.get("active")) and self._key_for(state) == self._target_key)
+        return state is None or (bool(state.get("active")) and state.get("event_memory", True)
+                                 and self._key_for(state) == self._target_key)
 
     def discard_other_session(self, state: dict[str, Any]) -> None:
         with self._lock:
             if not self._matches_locked(state):
                 self._reset_locked()
+            self.queue.reset(state["session_id"] if state.get("active") and state.get("event_memory", True) else None)
 
     def _prune_locked(self, now: float) -> None:
         cutoff = now - self._max_age_sec
         while self._events and (self._events[0].timestamp < cutoff or len(self._events) > self._max_events):
             self._events.popleft()
+        while self._evidence and (
+            not self._events or self._evidence[0].seq < self._events[0].seq
+            or self._evidence_bytes > self._evidence_limit or len(self._evidence) > 64
+        ):
+            self._evidence_bytes -= len(self._evidence.popleft().jpeg_bytes)
+
+    def snapshot(self, state, since, now):
+        """Immutable references, scoped to one active share. No OCR or decoding under lock."""
+        with self._lock:
+            if not state.get("event_memory", True) or not self._matches_locked(state):
+                return {}, {}
+            self._prune_locked(now)
+            return (
+                {e.seq: e for e in self._events if since <= e.timestamp <= now},
+                {f.seq: f for f in self._evidence if since <= f.timestamp <= now},
+            )
 
     def last_seq(self, state: dict[str, Any]) -> int:
         with self._lock:
@@ -406,12 +462,15 @@ class EventMemory:
         if not state.get("active"):
             self.clear()
             return False
+        if not state.get("event_memory", True) or (session_valid is not None and not session_valid()):
+            return False
 
         key = self._key_for(state)
         with self._lock:
             if self._target_key != key:
                 self._reset_locked()
                 self._target_key = key
+            generation = self._generation
             if not force and frame.seq <= self._last_indexed_seq:
                 return False
 
@@ -434,19 +493,25 @@ class EventMemory:
             cleaned.append({"text": text, "box": [int(v) for v in box]})
 
         if session_valid is not None and not session_valid():
-            self.clear()
+            # A slow response from a prior session must not erase newer events.
             return False
 
         with self._lock:
-            if self._target_key != key or (not force and frame.seq <= self._last_indexed_seq):
+            if (self._generation != generation or self._target_key != key
+                    or (not force and frame.seq <= self._last_indexed_seq)):
                 return False
             self._last_indexed_seq = max(self._last_indexed_seq, frame.seq)
-            self._last_indexed_ts = max(self._last_indexed_ts, frame.timestamp)
-            self._indexed_frames += 1
             if res.get("lang"):
                 self._ocr_lang = str(res["lang"])
             self._last_ocr_ms = int(res.get("ms") or 0)
             self._last_ocr_error = str(res.get("error") or "")
+            if self._last_ocr_error:
+                # Keep the last successful text for deduplication across an outage.
+                self._ocr_failures += 1
+                self._prune_locked(time.time())
+                return False
+            self._last_indexed_ts = max(self._last_indexed_ts, frame.timestamp)
+            self._indexed_frames += 1
 
             added = [
                 ln
@@ -454,7 +519,8 @@ class EventMemory:
                 if not _is_fuzzy_duplicate(_line_key(ln["text"]), ln["box"], self._prev_keys, self._prev_lines)
             ]
             is_first = not self._events
-            notable = force or is_first or bool(added) or frame.trigger == "click" or frame.change_score >= 12.0
+            notable = (force or is_first or bool(added) or frame.trigger == "click"
+                       or frame.transient or frame.change_score >= 12.0)
             self._prev_keys = {_line_key(ln["text"]) for ln in cleaned}
             self._prev_lines = [
                 (_line_key(ln["text"]), ln["box"], _DIGITS_RE.findall(_line_key(ln["text"])))
@@ -465,6 +531,11 @@ class EventMemory:
                 self._prune_locked(time.time())
                 return False
 
+            # Reuse the masked JPEG so any context_box can still be inspected
+            # after count/byte eviction from the main rolling buffer.
+            if len(frame.jpeg_bytes) <= self._evidence_limit:
+                self._evidence.append(frame)
+                self._evidence_bytes += len(frame.jpeg_bytes)
             self._events.append(
                 EventRecord(
                     seq=frame.seq,
@@ -490,8 +561,12 @@ class EventMemory:
             return {
                 "event_count": count,
                 "indexed_frames": self._indexed_frames if matches else 0,
+                "ocr_failures": self._ocr_failures if matches else 0,
+                "evidence_count": len(self._evidence) if matches else 0,
+                "evidence_bytes": self._evidence_bytes if matches else 0,
+                "last_ocr_age_sec": round(max(0, now-self._last_indexed_ts), 2) if matches and self._last_indexed_ts else None,
                 "event_span_sec": round(span, 1),
-                "ocr_lang": self._ocr_lang,
+                "ocr_lang": self._ocr_lang if matches else "",
                 "last_ocr_ms": self._last_ocr_ms if matches else 0,
                 "last_ocr_error": self._last_ocr_error if matches else "",
             }
@@ -520,10 +595,12 @@ class EventMemory:
         if queries:
             for item in queries[:12]:
                 s = str(item or "").strip()
-                if s:
+                if "|" in s:
+                    raw_queries.extend(part.strip() for part in s.split("|") if part.strip())
+                elif s:
                     raw_queries.append(s)
 
-        # Deduplicate while preserving user order, capped at 12 queries
+        # Deduplicate while preserving user order, capped at 24 expanded queries
         parsed_queries: list[tuple[str, list[str]]] = []
         seen_q: set[str] = set()
         for q_str in raw_queries:
@@ -533,7 +610,7 @@ class EventMemory:
             if terms and key_q not in seen_q:
                 seen_q.add(key_q)
                 parsed_queries.append((q_str, terms))
-            if len(parsed_queries) >= 12:
+            if len(parsed_queries) >= 24:
                 break
 
         is_batch = bool(queries) or ("|" in query and len(parsed_queries) > 1)
