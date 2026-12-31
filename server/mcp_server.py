@@ -25,6 +25,7 @@ from share_state import (  # noqa: E402
     read_state,
     record_capture,
     record_timeline,
+    request_open_viewer,
     set_sharing,
     stop_sharing,
     update_buffer_stats,
@@ -269,6 +270,19 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "show_what_i_saw",
+        "description": (
+            "Open (or focus) the live 'AGY View' mirror window on the user's desktop showing the exact "
+            "latest image or timeline storyboard that AGY just received and saw, so the user can verify "
+            "what AGY is looking at."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "stop_sharing",
         "description": "Immediately stop screen sharing, wipe the rolling frame buffer, and update the control bar.",
         "inputSchema": {
@@ -462,7 +476,9 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         img, meta = wc.capture_target(st, draw_cursor=True)
         cropped = wc.crop_region(img, region)
         jpeg_bytes, out_w, out_h = wc.encode_jpeg(cropped, max_edge=max_edge, quality=85)
-        saved_path = record_capture(jpeg_bytes)
+        region_tag = f" ｜ 區域：{region}" if region != "full" else ""
+        summary = f"單張即時 ｜ {meta['label']}{region_tag} ｜ {out_w}x{out_h}"
+        saved_path = record_capture(jpeg_bytes, summary=summary)
         b64 = base64.b64encode(jpeg_bytes).decode("ascii")
 
         content: list[dict[str, Any]] = [
@@ -481,7 +497,8 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             frames = _BUFFER.get_recent(seconds=seconds, max_frames=max_frames)
             if len(frames) >= 2:
                 sb_bytes, sb_w, sb_h, sb_meta = frame_buffer.compose_storyboard(frames)
-                sb_path = record_timeline(sb_bytes)
+                sb_summary = f"時間軸 {len(sb_meta)} 格（過去 {seconds:.0f}s） ｜ {meta['label']} ｜ {sb_w}x{sb_h}"
+                sb_path = record_timeline(sb_bytes, summary=sb_summary)
                 content.append(
                     {
                         "type": "image",
@@ -539,7 +556,10 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                         }
                     ],
                 }
-            saved = record_capture(found.jpeg_bytes)
+            saved = record_capture(
+                found.jpeg_bytes,
+                summary=f"歷史影格 #{found.seq} ｜ {found.source} ｜ {found.width}x{found.height}",
+            )
             return {
                 "content": [
                     {
@@ -577,7 +597,8 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             }
 
         sb_bytes, sb_w, sb_h, sb_meta = frame_buffer.compose_storyboard(frames)
-        sb_path = record_timeline(sb_bytes)
+        sb_summary = f"時間軸 {len(sb_meta)} 格（過去 {seconds:.0f}s） ｜ {st.get('label', '')} ｜ {sb_w}x{sb_h}"
+        sb_path = record_timeline(sb_bytes, summary=sb_summary)
         bstats = _BUFFER.stats()
         update_buffer_stats(bstats["buffer_count"], bstats["buffer_span_sec"])
         return {
@@ -603,6 +624,29 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                         ensure_ascii=False,
                     ),
                 },
+            ]
+        }
+
+    if name == "show_what_i_saw":
+        st = request_open_viewer()
+        bar_msg = _launch_share_bar()
+        last_at = float(st.get("last_sent_at") or 0.0)
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps(
+                        {
+                            "message": "已在桌面上開啟「AGY 實際看到的畫面」同步視窗。",
+                            "bar": bar_msg,
+                            "has_image": bool(last_at > 0 and st.get("last_sent_path")),
+                            "last_sent_kind": st.get("last_sent_kind", ""),
+                            "last_sent_summary": st.get("last_sent_summary", ""),
+                            "last_sent_at": time.strftime("%H:%M:%S", time.localtime(last_at)) if last_at > 0 else "",
+                        },
+                        ensure_ascii=False,
+                    ),
+                }
             ]
         }
 

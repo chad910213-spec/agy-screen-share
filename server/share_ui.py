@@ -19,6 +19,8 @@ _user32.GetParent.restype = wt.HWND
 from PIL import Image, ImageTk
 
 from share_state import (
+    LATEST_IMAGE_FILE,
+    LATEST_TIMELINE_FILE,
     clear_ui_info,
     focus_existing_ui,
     read_state,
@@ -81,6 +83,13 @@ class ShareBarApp:
         self.last_state_ts = 0.0
         self.preview_win: tk.Toplevel | None = None
         self.preview_photo: ImageTk.PhotoImage | None = None
+        self.agy_win: tk.Toplevel | None = None
+        self.agy_photo: ImageTk.PhotoImage | None = None
+        self.agy_img_lbl: tk.Label | None = None
+        self.agy_info_lbl: tk.Label | None = None
+        self.agy_view_mode = "auto"  # "auto" | "single" | "timeline"
+        self.last_sent_at = 0.0
+        self.last_viewer_req = int(read_state().get("open_viewer_req") or 0)
         self._drag_x = 0
         self._drag_y = 0
 
@@ -206,6 +215,9 @@ class ShareBarApp:
         self.preview_btn = self._make_btn(top_row, "預覽一幀", self._preview_frame, padx=10)
         self.preview_btn.pack(side="left", padx=(0, 6))
 
+        self.agy_btn = self._make_btn(top_row, "AGY 視角", self._open_agy_viewer, padx=10)
+        self.agy_btn.pack(side="left", padx=(0, 6))
+
         self.collapse_btn = self._make_btn(top_row, "收合", self._toggle_compact, padx=8)
         self.collapse_btn.pack(side="left")
 
@@ -238,6 +250,8 @@ class ShareBarApp:
         self.compact_lbl.pack(side="left", padx=(0, 10))
         self.compact_expand_btn = self._make_btn(self.compact_frame, "展開", self._toggle_compact, padx=8, pady=2)
         self.compact_expand_btn.pack(side="left", padx=(0, 6))
+        self.compact_agy_btn = self._make_btn(self.compact_frame, "視角", self._open_agy_viewer, padx=8, pady=2)
+        self.compact_agy_btn.pack(side="left", padx=(0, 6))
         self.compact_stop_btn = self._make_btn(
             self.compact_frame, "停止分享", self._toggle_share, bg=RED, padx=8, pady=2
         )
@@ -453,6 +467,120 @@ class ShareBarApp:
 
         exclude_window_from_capture(_top_hwnd(win))
 
+    def _set_agy_view_mode(self, mode: str) -> None:
+        self.agy_view_mode = mode
+        self._refresh_agy_viewer()
+
+    def _open_agy_viewer(self) -> None:
+        if self.agy_win and self.agy_win.winfo_exists():
+            self.agy_win.deiconify()
+            self.agy_win.lift()
+            self._refresh_agy_viewer()
+            return
+
+        win = tk.Toplevel(self.root)
+        self.agy_win = win
+        win.title("AGY 實際看到的畫面（自動同步・不會被截圖）")
+        win.configure(bg=BG)
+        win.attributes("-topmost", True)
+        win.resizable(False, False)
+
+        # Header controls
+        head = tk.Frame(win, bg=BG)
+        head.pack(fill="x", padx=10, pady=(10, 6))
+        tk.Label(
+            head,
+            text="每次 AGY 讀取畫面時自動更新：",
+            bg=BG,
+            fg=TEXT,
+            font=("Microsoft JhengHei UI", 9, "bold"),
+        ).pack(side="left")
+
+        self._make_btn(head, "最新送出", lambda: self._set_agy_view_mode("auto"), padx=8, pady=2).pack(
+            side="left", padx=(8, 4)
+        )
+        self._make_btn(head, "單張", lambda: self._set_agy_view_mode("single"), padx=8, pady=2).pack(
+            side="left", padx=(0, 4)
+        )
+        self._make_btn(head, "時間軸", lambda: self._set_agy_view_mode("timeline"), padx=8, pady=2).pack(
+            side="left", padx=(0, 4)
+        )
+
+        self.agy_img_lbl = tk.Label(
+            win,
+            text="AGY 尚未讀取任何畫面。\n開始分享並開口問 AGY「幫我看畫面」後，這裡會立即顯示它實際看到的畫面。",
+            bg="#0d0f13",
+            fg=MUTED,
+            font=("Microsoft JhengHei UI", 10),
+            width=72,
+            height=18,
+            justify="center",
+        )
+        self.agy_img_lbl.pack(padx=10, pady=(0, 6))
+
+        foot = tk.Frame(win, bg=BG)
+        foot.pack(fill="x", padx=10, pady=(0, 10))
+        self.agy_info_lbl = tk.Label(
+            foot,
+            text="待機中",
+            bg=BG,
+            fg=MUTED,
+            font=("Microsoft JhengHei UI", 8),
+            anchor="w",
+        )
+        self.agy_info_lbl.pack(side="left", fill="x", expand=True)
+        self._make_btn(foot, "關閉視窗", win.destroy, padx=10, pady=3).pack(side="right")
+
+        win.update_idletasks()
+        exclude_window_from_capture(_top_hwnd(win))
+        self._refresh_agy_viewer()
+
+    def _refresh_agy_viewer(self) -> None:
+        if not self.agy_win or not self.agy_win.winfo_exists() or not self.agy_img_lbl or not self.agy_info_lbl:
+            return
+
+        st = read_state()
+        mode = self.agy_view_mode
+        target_path = None
+        if mode == "single" and LATEST_IMAGE_FILE.exists():
+            target_path = LATEST_IMAGE_FILE
+            desc = "檢視：最新單張畫面"
+        elif mode == "timeline" and LATEST_TIMELINE_FILE.exists():
+            target_path = LATEST_TIMELINE_FILE
+            desc = "檢視：最新時間軸連環圖"
+        else:
+            raw_path = str(st.get("last_sent_path") or "")
+            if raw_path and os.path.exists(raw_path):
+                target_path = raw_path
+            elif LATEST_IMAGE_FILE.exists():
+                target_path = LATEST_IMAGE_FILE
+            elif LATEST_TIMELINE_FILE.exists():
+                target_path = LATEST_TIMELINE_FILE
+            desc = str(st.get("last_sent_summary") or "最新畫面")
+
+        if not target_path:
+            self.agy_photo = None
+            self.agy_img_lbl.configure(
+                image="",
+                text="AGY 尚未讀取任何畫面。\n開始分享並開口問 AGY「幫我看畫面」後，這裡會立即顯示它實際看到的畫面。",
+                width=72,
+                height=18,
+            )
+            self.agy_info_lbl.configure(text="尚未有傳送紀錄")
+            return
+
+        try:
+            with Image.open(target_path) as im:
+                view_img = im.convert("RGB")
+            view_img.thumbnail((880, 520), Image.Resampling.LANCZOS)
+            self.agy_photo = ImageTk.PhotoImage(view_img)
+            self.agy_img_lbl.configure(image=self.agy_photo, text="", width=0, height=0)
+            sent_at = float(st.get("last_sent_at") or os.path.getmtime(target_path))
+            ts = time.strftime("%H:%M:%S", time.localtime(sent_at))
+            self.agy_info_lbl.configure(text=f"AGY 於 {ts} 看到：{desc}")
+        except Exception as exc:
+            self.agy_info_lbl.configure(text=f"讀取畫面失敗：{exc}")
+
     def _apply_state_to_ui(self, state: dict[str, Any]) -> None:
         active = bool(state.get("active"))
         label = str(state.get("label") or "尚未選擇")
@@ -510,6 +638,14 @@ class ShareBarApp:
             elif 0 <= idx < len(self.targets):
                 self.combo.current(idx)
         self._apply_state_to_ui(st)
+        sent_at = float(st.get("last_sent_at") or 0.0)
+        if sent_at != self.last_sent_at:
+            self.last_sent_at = sent_at
+            self._refresh_agy_viewer()
+        req = int(st.get("open_viewer_req") or 0)
+        if req != self.last_viewer_req:
+            self.last_viewer_req = req
+            self._open_agy_viewer()
 
     def _poll_state(self) -> None:
         try:

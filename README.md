@@ -77,6 +77,7 @@
 | `set_share_target` | 依使用者明確指令切換分享特定視窗、單一螢幕或整個桌面 |
 | `get_shared_screen` | 擷取目前畫面（含游標），支援 `region` 區域放大與 `include_timeline` |
 | `get_screen_timeline` | 輸出最近 N 秒的帶時間戳連環圖，或用 `frame_seq` 放大單一歷史影格 |
+| `show_what_i_saw` | 在桌面彈出／聚焦「AGY 視角」同步視窗，直接確認 AGY 剛才實際看到的畫面 |
 | `stop_sharing` | 立即停止分享並清空記憶體中的暫存影格 |
 
 ---

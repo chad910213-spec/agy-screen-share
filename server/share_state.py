@@ -46,6 +46,11 @@ DEFAULT_STATE: dict[str, Any] = {
     "updated_at": 0.0,
     "last_capture_at": 0.0,
     "capture_count": 0,
+    "last_sent_kind": "",
+    "last_sent_path": "",
+    "last_sent_summary": "",
+    "last_sent_at": 0.0,
+    "open_viewer_req": 0,
 }
 
 
@@ -121,27 +126,49 @@ def update_buffer_stats(buffer_count: int, buffer_span_sec: float) -> None:
     write_state({"buffer_count": int(buffer_count), "buffer_span_sec": round(float(buffer_span_sec), 1)})
 
 
-def record_timeline(image_bytes: bytes) -> Path:
+def record_timeline(image_bytes: bytes, summary: str = "") -> Path:
     ensure_state_dir()
     tmp = LATEST_TIMELINE_FILE.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_bytes(image_bytes)
     os.replace(tmp, LATEST_TIMELINE_FILE)
+    now = time.time()
+    state = read_state()
+    write_state(
+        {
+            "last_capture_at": now,
+            "capture_count": int(state.get("capture_count", 0)) + 1,
+            "last_sent_kind": "timeline",
+            "last_sent_path": str(LATEST_TIMELINE_FILE),
+            "last_sent_summary": summary or "時間軸連環圖",
+            "last_sent_at": now,
+        }
+    )
     return LATEST_TIMELINE_FILE
 
 
-def record_capture(image_bytes: bytes) -> Path:
+def record_capture(image_bytes: bytes, summary: str = "") -> Path:
     ensure_state_dir()
     tmp = LATEST_IMAGE_FILE.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_bytes(image_bytes)
     os.replace(tmp, LATEST_IMAGE_FILE)
+    now = time.time()
     state = read_state()
     write_state(
         {
-            "last_capture_at": time.time(),
+            "last_capture_at": now,
             "capture_count": int(state.get("capture_count", 0)) + 1,
+            "last_sent_kind": "single",
+            "last_sent_path": str(LATEST_IMAGE_FILE),
+            "last_sent_summary": summary or "單張即時畫面",
+            "last_sent_at": now,
         }
     )
     return LATEST_IMAGE_FILE
+
+
+def request_open_viewer() -> dict[str, Any]:
+    state = read_state()
+    return write_state({"open_viewer_req": int(state.get("open_viewer_req", 0)) + 1})
 
 
 def write_ui_info(pid: int, hwnd: int = 0) -> None:

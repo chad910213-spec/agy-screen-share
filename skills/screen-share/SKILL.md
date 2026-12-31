@@ -42,6 +42,9 @@ continuous sequence of recent actions.
   buffer so you can trace continuous mouse movement, clicks, transitions, or
   flashing error messages. Pass `frame_seq` to inspect any specific historical
   frame from the storyboard at full stored resolution.
+- `show_what_i_saw`: Opens (or focuses) the live **AGY 視角** mirror window on
+  the user's desktop showing the exact latest frame or storyboard that AGY just
+  received, so the user can confirm AGY saw what they intended.
 - `stop_sharing`: Stops sharing immediately and wipes the RAM frame buffer.
 
 ## Interaction Rules
