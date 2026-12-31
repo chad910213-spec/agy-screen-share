@@ -31,7 +31,7 @@ class SamplingPlan:
     """Per-session timer with a short follow-up after an observed mouse press."""
 
     def __init__(self, st: dict[str, Any]) -> None:
-        self.interval = max(0.2, min(5.0, st["interval_ms"] / 1000))
+        self.interval = max(0.05, min(5.0, st["interval_ms"] / 1000))
         self.adaptive = st["adaptive_sampling"]
         self.due = 0.0
         self.unchanged = 0
@@ -59,15 +59,15 @@ class SamplingPlan:
         return trigger
 
     def sampled(self, started: float, changed: bool, trigger: str) -> None:
-        self._earliest = started + 0.2
+        self._earliest = started + min(0.2, self.interval)
         delay = self.interval
         if self.adaptive:
             self.unchanged = 0 if changed or trigger == "click" else self.unchanged + 1
-            # At the fastest setting keep observing through a 30 s demo, even
+            # At fast demo settings (<=0.2s) keep observing through a 30 s demo, even
             # if the user is waiting for a delayed, single-frame notification.
-            idle_after = 150 if self.interval == 0.2 else 3
+            idle_after = int(round(30.0 / self.interval)) if self.interval <= 0.2 else 3
             if trigger == "click":
-                delay = 0.2
+                delay = min(0.2, self.interval)
             elif self.unchanged >= idle_after:
                 delay = max(self.interval, min(3.0, self.interval * (2 if self.unchanged < idle_after+3 else 4)))
         self.due = started + delay

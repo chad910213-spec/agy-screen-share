@@ -344,6 +344,55 @@ class EventMemoryTests(unittest.TestCase):
                     mcp_server._BUFFER = old_buf
                     mcp_server._MEMORY = old_mem
 
+    def test_roi_ocr_maps_coordinates_merges_outside_lines_and_refreshes(self) -> None:
+        sizes_seen: list[tuple[int, int]] = []
+
+        def fake_ocr(jpg: bytes) -> dict:
+            with Image.open(io.BytesIO(jpg)) as im:
+                sizes_seen.append(im.size)
+            if len(sizes_seen) == 1:
+                return {"lang": "zh-Hant-TW", "ms": 90, "lines": [
+                    {"text": "TOP HEADER", "box": [20, 20, 300, 60]},
+                    {"text": "OLD STATUS", "box": [500, 700, 750, 740]},
+                ]}
+            # Local ROI coordinates for [400, 600, 900, 900] -> width 500, height 300
+            return {"lang": "zh-Hant-TW", "ms": 20, "lines": [
+                {"text": "ERROR 404", "box": [200, 300, 600, 500]},
+            ]}
+
+        mem = event_memory.EventMemory(recognizer=fake_ocr, max_age_sec=120.0)
+        st = {"active": True, "session_id": "s-roi", "mode": "monitor", "monitor_index": 1, "hwnd": 0, "title": ""}
+        jpg = _make_jpeg(size=(1000, 1000))
+        now = time.time()
+
+        # Frame 1: full frame
+        self.assertTrue(mem.index_frame(st, frame_buffer.BufferedFrame(1, now - 10, jpg, 1000, 1000, {}, "m1", 5.0)))
+        self.assertEqual(sizes_seen[0], (1000, 1000))
+
+        # Frame 2..6: ROI scans (area 500*300 = 150000 < 650000)
+        roi = [400, 600, 900, 900]
+        for seq in range(2, 7):
+            f = frame_buffer.BufferedFrame(
+                seq, now - (10 - seq), jpg, 1000, 1000, {}, "m1", 3.0,
+                focus_box=roi, changed_pct=4.5,
+            )
+            mem.index_frame(st, f)
+
+        self.assertEqual(mem.stats(state=st)["roi_scans"], 5)
+        self.assertEqual(sizes_seen[1], (500, 300))
+
+        # Verify ROI line mapped back to full-frame thousandths [500, 690, 700, 750] AND header preserved
+        found_err = mem.search(st, query="ERROR 404", now=now)
+        self.assertEqual(found_err["events"][0]["matched_lines"][0]["box"], [500, 690, 700, 750])
+        found_hdr = mem.search(st, query="TOP HEADER", now=now)
+        self.assertGreaterEqual(found_hdr["total_matches"], 2)
+
+        # Frame 7 (6th after full): MUST trigger full-frame refresh automatically
+        f7 = frame_buffer.BufferedFrame(7, now - 2, jpg, 1000, 1000, {}, "m1", 3.0, focus_box=roi, changed_pct=4.5)
+        mem.index_frame(st, f7)
+        self.assertEqual(sizes_seen[-1], (1000, 1000))
+        self.assertEqual(mem.stats(state=st)["last_ocr_mode"], "full")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import difflib
+import io
 import json
 import logging
+import math
 import queue
 import re
 import subprocess
@@ -14,6 +16,8 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable
+
+from PIL import Image
 
 from frame_buffer import BufferedFrame
 from ocr_queue import IndexQueue
@@ -195,6 +199,56 @@ def _is_fuzzy_duplicate(
     return False
 
 
+def _crop_roi_jpeg(jpeg_bytes: bytes, box: list[int]) -> tuple[bytes, list[int]] | None:
+    """Crop a thousandths ROI box for fast local WinRT OCR, returning (roi_jpeg, clamped_box)."""
+    try:
+        l, t, r, b = (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
+        l = max(0, min(999, l))
+        t = max(0, min(999, t))
+        r = max(l + 1, min(1000, r))
+        b = max(t + 1, min(1000, b))
+        with Image.open(io.BytesIO(jpeg_bytes)) as src:
+            rgb = src.convert("RGB")
+            w, h = rgb.size
+            px_l = l * w // 1000
+            px_t = t * h // 1000
+            px_r = math.ceil(r * w / 1000)
+            px_b = math.ceil(b * h / 1000)
+            if (px_r - px_l) < 16 or (px_b - px_t) < 16:
+                return None
+            crop = rgb.crop((px_l, px_t, px_r, px_b))
+            buf = io.BytesIO()
+            crop.save(buf, format="JPEG", quality=88, optimize=False)
+            norm_box = [
+                int(px_l * 1000 // w),
+                int(px_t * 1000 // h),
+                min(1000, int(math.ceil(px_r * 1000 / w))),
+                min(1000, int(math.ceil(px_b * 1000 / h))),
+            ]
+            return buf.getvalue(), norm_box
+    except Exception:
+        return None
+
+
+def _map_box_from_roi(local_box: list[int], roi: list[int]) -> list[int]:
+    """Map thousandths coordinates from a cropped ROI back to the full frame."""
+    rl, rt, rr, rb = roi
+    rw = max(1, rr - rl)
+    rh = max(1, rb - rt)
+    return [
+        max(0, min(1000, rl + int(math.floor(int(local_box[0]) * rw / 1000.0)))),
+        max(0, min(1000, rt + int(math.floor(int(local_box[1]) * rh / 1000.0)))),
+        max(0, min(1000, rl + int(math.ceil(int(local_box[2]) * rw / 1000.0)))),
+        max(0, min(1000, rt + int(math.ceil(int(local_box[3]) * rh / 1000.0)))),
+    ]
+
+
+def _center_in_box(line_box: list[int], roi: list[int]) -> bool:
+    cx = (line_box[0] + line_box[2]) * 0.5
+    cy = (line_box[1] + line_box[3]) * 0.5
+    return roi[0] <= cx <= roi[2] and roi[1] <= cy <= roi[3]
+
+
 @dataclass
 class EventRecord:
     seq: int
@@ -364,6 +418,10 @@ class EventMemory:
         self._ocr_failures = 0
         self._prev_keys: set[str] = set()
         self._prev_lines: list[tuple[str, list[int], list[str]]] = []
+        self._prev_all_lines: list[dict[str, Any]] = []
+        self._roi_scans = 0
+        self._consecutive_roi = 0
+        self._last_ocr_mode = "full"
         self._ocr_lang: str = ""
         self._last_ocr_ms: int = 0
         self._last_ocr_error: str = ""
@@ -400,6 +458,10 @@ class EventMemory:
         self._last_ocr_ms = 0
         self._prev_keys.clear()
         self._prev_lines.clear()
+        self._prev_all_lines.clear()
+        self._roi_scans = 0
+        self._consecutive_roi = 0
+        self._last_ocr_mode = "full"
         self._last_ocr_error = ""
 
     def _key_for(self, state: dict[str, Any]) -> tuple[Any, ...]:
@@ -466,6 +528,7 @@ class EventMemory:
             return False
 
         key = self._key_for(state)
+        roi_box: list[int] | None = None
         with self._lock:
             if self._target_key != key:
                 self._reset_locked()
@@ -473,8 +536,29 @@ class EventMemory:
             generation = self._generation
             if not force and frame.seq <= self._last_indexed_seq:
                 return False
+            # Fast ROI OCR when only a localized region changed (refresh full frame every 6th scan).
+            fb = frame.focus_box
+            if (
+                not force
+                and self._events
+                and self._prev_all_lines
+                and self._consecutive_roi < 5
+                and isinstance(fb, list)
+                and len(fb) == 4
+                and 0 < frame.changed_pct < 30.0
+                and ((fb[2] - fb[0]) * (fb[3] - fb[1])) < 650000
+            ):
+                roi_box = [int(v) for v in fb]
+            base_lines = list(self._prev_all_lines)
 
-        res = self._recognize(frame.jpeg_bytes)
+        payload_bytes = frame.jpeg_bytes
+        active_roi: list[int] | None = None
+        if roi_box is not None:
+            cropped = _crop_roi_jpeg(frame.jpeg_bytes, roi_box)
+            if cropped is not None:
+                payload_bytes, active_roi = cropped
+
+        res = self._recognize(payload_bytes)
 
         # Normalize extracted lines outside the lock.
         cleaned: list[dict[str, Any]] = []
@@ -490,7 +574,19 @@ class EventMemory:
             if not lk or lk in seen_in_frame:
                 continue
             seen_in_frame.add(lk)
-            cleaned.append({"text": text, "box": [int(v) for v in box]})
+            mapped_box = _map_box_from_roi(box, active_roi) if active_roi is not None else [int(v) for v in box]
+            cleaned.append({"text": text, "box": mapped_box})
+
+        # For ROI scans, preserve known full-frame lines outside the changed ROI.
+        merged_lines = cleaned
+        if active_roi is not None and not res.get("error"):
+            merged_lines = [ln for ln in base_lines if not _center_in_box(ln["box"], active_roi)]
+            merged_keys = {_line_key(ln["text"]) for ln in merged_lines}
+            for ln in cleaned:
+                lk = _line_key(ln["text"])
+                if lk not in merged_keys:
+                    merged_keys.add(lk)
+                    merged_lines.append(ln)
 
         if session_valid is not None and not session_valid():
             # A slow response from a prior session must not erase newer events.
@@ -512,6 +608,13 @@ class EventMemory:
                 return False
             self._last_indexed_ts = max(self._last_indexed_ts, frame.timestamp)
             self._indexed_frames += 1
+            if active_roi is not None:
+                self._roi_scans += 1
+                self._consecutive_roi += 1
+                self._last_ocr_mode = "roi"
+            else:
+                self._consecutive_roi = 0
+                self._last_ocr_mode = "full"
 
             added = [
                 ln
@@ -521,10 +624,11 @@ class EventMemory:
             is_first = not self._events
             notable = (force or is_first or bool(added) or frame.trigger == "click"
                        or frame.transient or frame.change_score >= 12.0)
-            self._prev_keys = {_line_key(ln["text"]) for ln in cleaned}
+            self._prev_all_lines = merged_lines[:60]
+            self._prev_keys = {_line_key(ln["text"]) for ln in self._prev_all_lines}
             self._prev_lines = [
                 (_line_key(ln["text"]), ln["box"], _DIGITS_RE.findall(_line_key(ln["text"])))
-                for ln in cleaned
+                for ln in self._prev_all_lines
             ]
 
             if not notable:
@@ -544,7 +648,7 @@ class EventMemory:
                     change_score=frame.change_score,
                     cursor=frame.cursor,
                     added_lines=added[:25],
-                    all_lines=cleaned[:60],
+                    all_lines=self._prev_all_lines,
                 )
             )
             self._prune_locked(time.time())
@@ -561,6 +665,8 @@ class EventMemory:
             return {
                 "event_count": count,
                 "indexed_frames": self._indexed_frames if matches else 0,
+                "roi_scans": self._roi_scans if matches else 0,
+                "last_ocr_mode": self._last_ocr_mode if matches else "full",
                 "ocr_failures": self._ocr_failures if matches else 0,
                 "evidence_count": len(self._evidence) if matches else 0,
                 "evidence_bytes": self._evidence_bytes if matches else 0,

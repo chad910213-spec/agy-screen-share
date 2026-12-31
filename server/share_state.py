@@ -206,7 +206,7 @@ def clamp_settings(
 ) -> dict[str, Any]:
     out: dict[str, Any] = {}
     if interval_ms is not None:
-        out["interval_ms"] = max(200, min(5000, int(round(float(interval_ms)))))
+        out["interval_ms"] = max(50, min(5000, int(round(float(interval_ms)))))
     if buffer_seconds is not None:
         out["buffer_seconds"] = max(10, min(600, int(round(float(buffer_seconds)))))
     if buffer_max_frames is not None:

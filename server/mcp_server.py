@@ -145,7 +145,7 @@ def _background_capture_loop() -> None:
                 if now - last_stat_sync >= 1.5 or stats["last_error"] != st["last_error"]:
                     _sync_stats(st, stats)
                     last_stat_sync = now
-            delay = 0.04 if plan.adaptive else 0.25
+            delay = 0.015 if (plan.adaptive or plan.interval < 0.2) else 0.25
             _STOP_EVENT.wait(max(0.01, min(delay, plan.due - time.monotonic())))
         except Exception:
             logging.exception("Background sampling failed")
@@ -287,9 +287,9 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "interval_ms": {
                     "type": "integer",
-                    "minimum": 200,
+                    "minimum": 50,
                     "maximum": 5000,
-                    "description": "Background rolling capture interval in ms (e.g., 200, 300, 500, 800, 1000).",
+                    "description": "Background rolling capture interval in ms (e.g., 50, 100, 200, 300, 500, 800, 1000).",
                 },
             },
             "required": ["mode"],
@@ -1147,7 +1147,7 @@ def main() -> None:
                         {
                             "protocolVersion": client_ver,
                             "capabilities": {"tools": {}},
-                            "serverInfo": {"name": "screen-share", "version": "2.4.2"},
+                            "serverInfo": {"name": "screen-share", "version": "2.5.0"},
                         },
                     )
                 elif method == "ping":

@@ -49,6 +49,8 @@ class ShareStateTests(unittest.TestCase):
         self.assertFalse(current["adaptive_sampling"])
         self.assertEqual(current["buffer_max_mb"], 16)
         self.assertEqual(ss.update_settings(buffer_max_mb=2000)["buffer_max_mb"], 1024)
+        self.assertEqual(ss.update_settings(interval_ms=50)["interval_ms"], 50)
+        self.assertEqual(ss.update_settings(interval_ms=10)["interval_ms"], 50)
 
     def test_stop_clears_previews_and_invalidates_delayed_writes(self):
         sid = ss.set_sharing(active=True, mode="all")["session_id"]

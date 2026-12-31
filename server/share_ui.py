@@ -37,6 +37,8 @@ from share_state import (
 )
 
 INTERVAL_OPTIONS = [
+    ("0.05 秒", 50),
+    ("0.1 秒", 100),
     ("0.2 秒", 200),
     ("0.3 秒", 300),
     ("0.5 秒", 500),
@@ -707,7 +709,7 @@ class ShareBarApp:
                 frames = max(20, min(3500, int(max_frames_var.get())))
                 q = max(50, min(95, int(quality_var.get())))
                 cap = max(16, min(1024, int(max_mb_var.get())))
-                iv = max(0.2, min(5.0, float(interval_var.get())))
+                iv = max(0.05, min(5.0, float(interval_var.get())))
                 est_kb = 120 + (q - 50) * 3.8  # calibrated to ~1080p frames (~0.23 MiB at q=78)
                 if cap < 256:
                     est_kb *= 0.55  # 1280px cap when <256 MiB
@@ -769,7 +771,7 @@ class ShareBarApp:
         buf_entry.bind("<Return>", lambda _e: _auto_tune_from_duration())
         sec_btns = tk.Frame(body, bg=BG)
         sec_btns.grid(row=1, column=2, sticky="w", pady=6)
-        for lbl, val in [("30s", "30"), ("60s", "60"), ("120s", "120"), ("300s", "300"), ("600s", "600")]:
+        for lbl, val in [("15s", "15"), ("30s", "30"), ("60s", "60"), ("120s", "120"), ("300s", "300"), ("600s", "600")]:
             self._make_btn(sec_btns, lbl, lambda v=val: _set_duration_preset(v), padx=6, pady=2).pack(side="left", padx=2)
 
         # Row 2: Sampling interval (auto-tuned from duration, still manually editable)
@@ -779,8 +781,8 @@ class ShareBarApp:
         _make_entry(body, interval_var).grid(row=2, column=1, sticky="w", padx=(6, 8), pady=6)
         iv_btns = tk.Frame(body, bg=BG)
         iv_btns.grid(row=2, column=2, sticky="w", pady=6)
-        for lbl, val in [("0.2s", "0.2"), ("0.3s", "0.3"), ("0.5s", "0.5"), ("0.8s", "0.8"), ("1.0s", "1.0"), ("2.0s", "2.0")]:
-            self._make_btn(iv_btns, lbl, lambda v=val: interval_var.set(v), padx=6, pady=2).pack(side="left", padx=2)
+        for lbl, val in [("0.05s", "0.05"), ("0.1s", "0.1"), ("0.2s", "0.2"), ("0.5s", "0.5"), ("0.8s", "0.8"), ("1.0s", "1.0")]:
+            self._make_btn(iv_btns, lbl, lambda v=val: interval_var.set(v), padx=5, pady=2).pack(side="left", padx=2)
 
         # Row 3: Max frames
         tk.Label(body, text="最大影格數：", bg=BG, fg=TEXT, font=("Microsoft JhengHei UI", 9)).grid(

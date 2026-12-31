@@ -1,7 +1,7 @@
 {
   "name": "screen-share",
   "displayName": "Screen Share",
-  "version": "2.4.2",
+  "version": "2.5.0",
   "description": "Windows screen sharing for Antigravity with focused demo recaps, privacy masks, adaptive capture, pinned review and offline WinRT OCR event memory.",
   "suggestedPrompts": [
     "打開螢幕分享控制列，我想跟你邊開語音邊看畫面",
