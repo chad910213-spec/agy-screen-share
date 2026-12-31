@@ -1,0 +1,11 @@
+{
+  "name": "screen-share",
+  "displayName": "Screen Share",
+  "version": "2.0.0",
+  "description": "Teams-style Windows screen and window sharing with 0.5-1s rolling frame buffer, mouse cursor overlay, and timeline storyboard replay for Antigravity Voice mode.",
+  "suggestedPrompts": [
+    "打開螢幕分享控制列，我想跟你邊開語音邊看畫面",
+    "幫我看一下我剛才那幾秒的操作哪裡出錯",
+    "停止螢幕分享"
+  ]
+}

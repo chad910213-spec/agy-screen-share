@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "screen-share-mcp": {
+      "command": "python",
+      "args": [
+        "C:\\Users\\YOUR_USER\\.gemini\\config\\plugins\\screen-share\\server\\mcp_server.py"
+      ]
+    }
+  }
+}
