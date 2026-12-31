@@ -171,13 +171,13 @@ def recommend_settings_for_duration(buffer_seconds: int | float) -> dict[str, An
         if (sec / (iv_ms / 1000.0)) <= 880:
             interval_ms = iv_ms
             break
-    frames = max(60, min(1000, int(math.ceil((sec / (interval_ms / 1000.0)) * 1.15))))
-    # Round frames nicely to multiples of 50 (clamped to 1000).
-    frames = min(1000, int(math.ceil(frames / 50.0) * 50))
-    ocr_interval_ms = 1000 if sec <= 120 else (2000 if sec <= 420 else 2000)
+    frames = max(60, min(3500, int(math.ceil((sec / (interval_ms / 1000.0)) * 1.15))))
+    # Round frames nicely to multiples of 50 (clamped to 3500).
+    frames = min(3500, int(math.ceil(frames / 50.0) * 50))
+    ocr_interval_ms = 1000 if sec <= 120 else 2000
     # Empirical 1080p q=78-82 average is ~0.24-0.26 MiB/frame; round up to 64 MiB steps.
     est_mb = frames * (0.28 if interval_ms == 200 and sec <= 60 else 0.26)
-    max_mb = max(128, min(512, int(math.ceil(est_mb / 64.0) * 64)))
+    max_mb = max(128, min(1024, int(math.ceil(est_mb / 64.0) * 64)))
     if sec >= 120 and frames >= 300 and max_mb < 256:
         max_mb = 256
     return {
@@ -210,9 +210,9 @@ def clamp_settings(
     if buffer_seconds is not None:
         out["buffer_seconds"] = max(10, min(600, int(round(float(buffer_seconds)))))
     if buffer_max_frames is not None:
-        out["buffer_max_frames"] = max(20, min(1000, int(round(float(buffer_max_frames)))))
+        out["buffer_max_frames"] = max(20, min(3500, int(round(float(buffer_max_frames)))))
     if buffer_max_mb is not None:
-        out["buffer_max_mb"] = max(16, min(512, int(round(float(buffer_max_mb)))))
+        out["buffer_max_mb"] = max(16, min(1024, int(round(float(buffer_max_mb)))))
     if adaptive_sampling is not None:
         out["adaptive_sampling"] = bool(adaptive_sampling)
     if event_memory is not None:

@@ -131,6 +131,10 @@ class ShareBarTests(unittest.TestCase):
         self.assertEqual(rec["interval_ms"], 800)
         self.assertGreaterEqual(rec["buffer_max_frames"], 850)
         self.assertGreaterEqual(rec["buffer_max_mb"], 256)
+        # Verify raised hard caps allow full 600s @ 0.2s (3000 frames / 1024 MiB)
+        high = ss.update_settings(buffer_seconds=600, interval_ms=200, buffer_max_frames=3500, buffer_max_mb=1024)
+        self.assertEqual(high["buffer_max_frames"], 3500)
+        self.assertEqual(high["buffer_max_mb"], 1024)
 
         self.app._open_settings()
         dialog = self.app.settings_win

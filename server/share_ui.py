@@ -704,9 +704,9 @@ class ShareBarApp:
         def _update_estimate(*_args: Any) -> None:
             try:
                 sec = max(10.0, min(600.0, float(buf_sec_var.get())))
-                frames = max(20, min(1000, int(max_frames_var.get())))
+                frames = max(20, min(3500, int(max_frames_var.get())))
                 q = max(50, min(95, int(quality_var.get())))
-                cap = max(16, min(512, int(max_mb_var.get())))
+                cap = max(16, min(1024, int(max_mb_var.get())))
                 iv = max(0.2, min(5.0, float(interval_var.get())))
                 est_kb = 120 + (q - 50) * 3.8  # calibrated to ~1080p frames (~0.23 MiB at q=78)
                 if cap < 256:
@@ -813,7 +813,7 @@ class ShareBarApp:
             row=6, column=0, sticky="w", pady=6
         )
         _make_entry(body, max_mb_var).grid(row=6, column=1, sticky="w", padx=(6, 8), pady=6)
-        tk.Label(body, text="16–512，超出上限時移除最舊影格", bg=BG, fg=MUTED, font=("Microsoft JhengHei UI", 8)).grid(
+        tk.Label(body, text="16–1024，超出上限時移除最舊影格", bg=BG, fg=MUTED, font=("Microsoft JhengHei UI", 8)).grid(
             row=6, column=2, sticky="w", pady=6
         )
         # Keep adaptive_sampling as the first Checkbutton for deterministic UI tests.

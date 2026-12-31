@@ -166,7 +166,7 @@ class RollingFrameBuffer:
         max_bytes: int = 128 * 1024 * 1024,
     ) -> None:
         self._lock = threading.Lock()
-        self._max_frames = max(20, min(1000, int(max_frames)))
+        self._max_frames = max(20, min(3500, int(max_frames)))
         self._frames: deque[BufferedFrame] = deque()
         self._review = None
         self._max_bytes = max(1, int(max_bytes))
@@ -195,7 +195,7 @@ class RollingFrameBuffer:
         """Update buffer limits live without losing existing buffered frames."""
         with self._lock:
             if max_frames is not None:
-                self._max_frames = max(20, min(1000, int(max_frames)))
+                self._max_frames = max(20, min(3500, int(max_frames)))
             if max_bytes is not None:
                 self._max_bytes = max(1, int(max_bytes))
             if max_age_sec is not None:
